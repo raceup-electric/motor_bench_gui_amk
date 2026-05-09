@@ -1,0 +1,6 @@
+[submodule "dbcc"]
+	path = dbcc
+	url = https://github.com/raceup-electric/dbcc
+[submodule "dbc/dbcc"]
+	path = dbc/dbcc
+	url = https://github.com/raceup-electric/dbcc
