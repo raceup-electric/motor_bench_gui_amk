@@ -362,7 +362,7 @@
       <div class="error" id="error-text"></div>
     </section>
 
-    <div class="footer">Avvio: <code>cargo run -- -m rl -c can0</code> poi apri questa pagina. Spazio = stop, Invio = start switching.</div>
+    <div class="footer">Avvio: <code>cargo run -- -c can0</code> poi apri questa pagina. Motore fisso: <code>FR</code>. Spazio = stop, Invio = start switching.</div>
   </main>
 
   <script>
@@ -478,7 +478,7 @@
 
     function applySnapshot(snapshot) {
       state.snapshot = snapshot;
-      el.subtitle.textContent = `${snapshot.motor_label} on ${snapshot.can_interface}`;
+      el.subtitle.textContent = `FR on ${snapshot.can_interface}`;
       setStatusPill(snapshot.status_text);
       el.actualVelocity.textContent = `${snapshot.actual_velocity} rpm`;
       el.voltage.textContent = String(snapshot.voltage);

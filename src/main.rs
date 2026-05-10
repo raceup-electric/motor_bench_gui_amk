@@ -18,15 +18,13 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-use crate::can::{FeedbackSnapshot, Motor, WorkerCommand, WorkerUpdate};
+use crate::can::{FeedbackSnapshot, WorkerCommand, WorkerUpdate};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about)]
 struct Cli {
-    #[arg(short, long, value_enum, default_value_t = Motor::Rl)]
-    motor: Motor,
     #[arg(short, long)]
     can: Option<String>,
     #[arg(long, default_value = "127.0.0.1")]
@@ -46,8 +44,6 @@ struct AppState {
 
 #[derive(Debug, Clone, Serialize)]
 struct WebSnapshot {
-    motor: Motor,
-    motor_label: String,
     can_interface: String,
     actual_velocity: i16,
     voltage: i16,
@@ -63,10 +59,8 @@ struct WebSnapshot {
 }
 
 impl WebSnapshot {
-    fn initial(motor: Motor, can_interface: String) -> Self {
+    fn initial(can_interface: String) -> Self {
         Self {
-            motor,
-            motor_label: motor.label().to_string(),
             can_interface,
             actual_velocity: 0,
             voltage: 0,
@@ -83,8 +77,6 @@ impl WebSnapshot {
     }
 
     fn update_from_feedback(&mut self, feedback: FeedbackSnapshot) {
-        self.motor = feedback.motor;
-        self.motor_label = feedback.motor.label().to_string();
         self.actual_velocity = feedback.actual_velocity;
         self.voltage = feedback.voltage;
         self.current = feedback.current;
@@ -131,12 +123,9 @@ async fn main() -> Result<()> {
 
     let (command_tx, command_rx) = crossbeam_channel::unbounded();
     let (update_tx, update_rx) = crossbeam_channel::unbounded();
-    let _worker = can::spawn_worker(can_name.clone(), cli.motor, command_rx, update_tx);
+    let _worker = can::spawn_worker(can_name.clone(), command_rx, update_tx);
 
-    let latest = Arc::new(RwLock::new(WebSnapshot::initial(
-        cli.motor,
-        can_name.clone(),
-    )));
+    let latest = Arc::new(RwLock::new(WebSnapshot::initial(can_name.clone())));
     let (events_tx, _) = broadcast::channel(512);
 
     bridge_worker_updates(update_rx, latest.clone(), events_tx.clone(), can_name.clone());
@@ -163,7 +152,7 @@ async fn main() -> Result<()> {
         .with_context(|| format!("bind server on {addr}"))?;
 
     println!("web ui: http://{addr}");
-    println!("motor: {:?} | can: {}", cli.motor, can_name);
+    println!("motor: FR | can: {}", can_name);
 
     axum::serve(listener, app).await.context("run web server")
 }
