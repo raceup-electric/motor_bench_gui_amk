@@ -300,7 +300,7 @@
       <section class="panel controls">
         <div class="actions">
           <button id="ask-hv" class="secondary">Ask HV</button>
-          <button id="start-switching" class="primary">RF / Start Switching [Enter]</button>
+          <button id="start-switching" class="primary">Start Switching [Enter]</button>
           <button id="stop-all" class="stop">STOP [Space]</button>
         </div>
 
@@ -312,7 +312,6 @@
           <div class="metric"><div class="label">Cmd Torque</div><div class="value" id="cmd-torque">0.0</div></div>
           <div class="metric"><div class="label">Cmd Speed</div><div class="value" id="cmd-speed">0</div></div>
           <div class="metric"><div class="label">Link</div><div class="value" id="link-status">offline</div></div>
-          <div class="metric"><div class="label">RF Ack</div><div class="value" id="rf-status">false</div></div>
         </div>
 
         <div class="field">
@@ -351,10 +350,6 @@
           <div id="status-lamps"></div>
         </div>
 
-        <div class="lamp-group">
-          <h3>RF</h3>
-          <div id="rf-lamps"></div>
-        </div>
       </aside>
     </section>
 
@@ -367,7 +362,7 @@
       <div class="error" id="error-text"></div>
     </section>
 
-    <div class="footer">Avvio: <code>cargo run -- -m rl -c can0</code> poi apri questa pagina. Spazio = stop, Invio = RF / start switching.</div>
+    <div class="footer">Avvio: <code>cargo run -- -m rl -c can0</code> poi apri questa pagina. Spazio = stop, Invio = start switching.</div>
   </main>
 
   <script>
@@ -394,7 +389,6 @@
       cmdTorque: document.getElementById('cmd-torque'),
       cmdSpeed: document.getElementById('cmd-speed'),
       linkStatus: document.getElementById('link-status'),
-      rfStatus: document.getElementById('rf-status'),
       torqueRange: document.getElementById('torque-range'),
       torqueInput: document.getElementById('torque-input'),
       speedRange: document.getElementById('speed-range'),
@@ -404,7 +398,6 @@
       impulseSeconds: document.getElementById('impulse-seconds'),
       controlLamps: document.getElementById('control-lamps'),
       statusLamps: document.getElementById('status-lamps'),
-      rfLamps: document.getElementById('rf-lamps'),
       errorText: document.getElementById('error-text'),
       canvas: document.getElementById('telemetry-chart'),
     };
@@ -431,7 +424,7 @@
       el.statusPill.textContent = text;
       el.statusPill.style.background =
         text === 'switching enabled' ? '#145f3c' :
-        (text === 'waiting for precharge' || text === 'waiting for rf ack') ? '#725312' :
+        text === 'waiting for precharge' ? '#725312' :
         text === 'inverter error' ? '#742b2b' :
         '#2b3640';
     }
@@ -494,12 +487,8 @@
       el.cmdTorque.textContent = snapshot.positive_torque.toFixed(1);
       el.cmdSpeed.textContent = String(snapshot.target_speed);
       el.linkStatus.textContent = snapshot.connected ? 'live' : 'offline';
-      el.rfStatus.textContent = String(snapshot.rf_ack || snapshot.legacy_rf_ack);
       renderLamps(el.controlLamps, CONTROL_LAMPS, snapshot.control);
       renderLamps(el.statusLamps, STATUS_LAMPS, snapshot.status);
-      el.rfLamps.innerHTML =
-        lampMarkup('RF Ack (new)', snapshot.rf_ack) +
-        lampMarkup('RF Ack (legacy)', snapshot.legacy_rf_ack);
       el.errorText.textContent = snapshot.last_error || '';
       addSample(snapshot);
       drawChart();

@@ -56,8 +56,6 @@ struct WebSnapshot {
     positive_torque: f32,
     status: crate::can::StatusWord,
     control: crate::can::ControlWord,
-    rf_ack: bool,
-    legacy_rf_ack: bool,
     status_text: String,
     connected: bool,
     last_frame_age_ms: u128,
@@ -77,8 +75,6 @@ impl WebSnapshot {
             positive_torque: 0.0,
             status: crate::can::StatusWord::default(),
             control: crate::can::ControlWord::default(),
-            rf_ack: false,
-            legacy_rf_ack: false,
             status_text: "idle".to_string(),
             connected: false,
             last_frame_age_ms: u128::MAX,
@@ -96,8 +92,6 @@ impl WebSnapshot {
         self.positive_torque = feedback.positive_torque;
         self.status = feedback.status;
         self.control = feedback.control;
-        self.rf_ack = feedback.rf_ack;
-        self.legacy_rf_ack = feedback.legacy_rf_ack;
         self.status_text = feedback.status_text.to_string();
         self.connected = feedback.connected;
         self.last_frame_age_ms = feedback.last_frame_age_ms;
