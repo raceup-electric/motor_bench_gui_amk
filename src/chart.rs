@@ -32,7 +32,7 @@ pub struct ChartInteraction {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Zoom { cursor_x: f32, delta_lines: f32 },
+    Zoom { _cursor_x: f32, delta_lines: f32 },
     Pan { delta_pixels: f32, width: f32 },
 }
 
@@ -54,7 +54,7 @@ impl<'a> TelemetryChart<'a> {
     pub fn view(self) -> Element<'a, Message> {
         iced::widget::canvas(self)
             .width(Length::Fill)
-            .height(Length::Fixed(360.0))
+            .height(Length::Fixed(820.0))
             .into()
     }
 }
@@ -94,7 +94,7 @@ impl Program<Message> for TelemetryChart<'_> {
                     return (
                         canvas::event::Status::Captured,
                         Some(Message::Zoom {
-                            cursor_x: position.x,
+                            _cursor_x: position.x,
                             delta_lines: lines,
                         }),
                     );
@@ -237,18 +237,17 @@ fn draw_plot(
         1 => sample.voltage,
         _ => sample.current,
     });
-    let (mut min, mut max) = values.fold((f32::MAX, f32::MIN), |(min, max), value| {
+    let (real_min, real_max) = values.fold((f32::MAX, f32::MIN), |(min, max), value| {
         (min.min(value), max.max(value))
     });
-
-    if (max - min).abs() < f32::EPSILON {
-        min -= 1.0;
-        max += 1.0;
+    let mut extent = real_min.abs().max(real_max.abs());
+    if extent < f32::EPSILON {
+        extent = 1.0;
     } else {
-        let pad = (max - min) * 0.15;
-        min -= pad;
-        max += pad;
+        extent *= 1.15;
     }
+    let min = -extent;
+    let max = extent;
 
     for step in 0..=4 {
         let y = rect.y + rect.height * (step as f32 / 4.0);
@@ -282,14 +281,14 @@ fn draw_plot(
     frame.stroke(&path, Stroke::default().with_color(color).with_width(2.0));
 
     frame.fill_text(Text {
-        content: format!("{max:.1}"),
+        content: format!("{real_max:.1}"),
         position: Point::new(rect.x + rect.width - 48.0, rect.y + 14.0),
         color: Color::from_rgb8(0xC3, 0xCC, 0xD8),
         size: Pixels(12.0),
         ..Text::default()
     });
     frame.fill_text(Text {
-        content: format!("{min:.1}"),
+        content: format!("{real_min:.1}"),
         position: Point::new(rect.x + rect.width - 48.0, rect.y + rect.height - 4.0),
         color: Color::from_rgb8(0xC3, 0xCC, 0xD8),
         size: Pixels(12.0),
