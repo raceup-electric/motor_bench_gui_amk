@@ -283,8 +283,7 @@ fn run_worker(
         }
 
         let hv_ready = feedback.status.hv_on_ack || feedback.status.hv_on;
-        let rf_allowed =
-            demand.hv_requested && connected && feedback.voltage >= config::RF_ENABLE_MIN_VOLTAGE;
+        let rf_allowed = demand.hv_requested && connected;
         let error_reset_active = error_reset_until
             .is_some_and(|until| Instant::now() < until);
         let control = derive_control_word(demand, rf_allowed, error_reset_active);
@@ -313,8 +312,6 @@ fn run_worker(
                 "inverter error"
             } else if demand.rf_requested && !demand.hv_requested {
                 "rf blocked: hv off"
-            } else if demand.hv_requested && feedback.voltage < config::RF_ENABLE_MIN_VOLTAGE {
-                "rf blocked: low voltage"
             } else if demand.rf_requested && control.enable {
                 "rf enabled"
             } else if demand.hv_requested && !hv_ready {

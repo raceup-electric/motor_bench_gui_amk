@@ -2,8 +2,6 @@ use std::time::{Duration, Instant};
 
 use iced::{event, keyboard, time, Event, Subscription, Task};
 
-use crate::config;
-
 use super::state::{App, KeyShortcut, Message};
 
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
@@ -51,11 +49,6 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::RfToggled(enabled) => {
             if enabled && !app.hv_enabled {
                 app.error_text = Some("cannot enable R before H".to_string());
-            } else if enabled && app.snapshot.voltage < config::RF_ENABLE_MIN_VOLTAGE {
-                app.error_text = Some(format!(
-                    "cannot enable R below {} V",
-                    config::RF_ENABLE_MIN_VOLTAGE
-                ));
             } else {
                 app.rf_enabled = enabled;
                 app.send_command(crate::can::WorkerCommand::SetRf(enabled));
