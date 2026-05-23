@@ -23,7 +23,7 @@ fn main() {
         .expect("failed to generate bindings");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("missing OUT_DIR"));
-    bindings
-        .write_to_file(out_dir.join("bindings.rs"))
-        .expect("failed to write bindings");
+    bindings.write_to_file(out_dir.join("bindings.rs")).expect(
+        "failed to write bindings",
+    );
 }

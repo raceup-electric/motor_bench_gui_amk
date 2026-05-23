@@ -5,6 +5,10 @@ use iced::widget::canvas::Cache;
 
 use crate::can::{FeedbackSnapshot, WorkerCommand, WorkerUpdate};
 use crate::chart::{ChartSample, ChartViewport};
+use crate::config;
+
+const MAX_IMPULSE_TORQUE: f32 = 21.0;
+const HIGH_TORQUE_ZERO_PAUSE_THRESHOLD: f32 = 15.0;
 
 pub struct App {
     pub can_interface: String,
@@ -22,6 +26,8 @@ pub struct App {
     pub impulse_torque: String,
     pub impulse_speed: String,
     pub impulse_seconds: String,
+    pub impulse_steps: String,
+    pub auto_increment_impulse_torque: bool,
     pub error_text: Option<String>,
     pub reset_flash_until: Option<Instant>,
     pub impulse_flash_until: Option<Instant>,
@@ -44,7 +50,10 @@ pub enum Message {
     ImpulseTorqueChanged(String),
     ImpulseSpeedChanged(String),
     ImpulseSecondsChanged(String),
+    ImpulseStepsChanged(String),
+    AutoIncrementImpulseToggled(bool),
     FireImpulse,
+    FireSteppedImpulse,
     ResetChart,
     Chart(crate::chart::Message),
 }
@@ -78,8 +87,10 @@ impl App {
             torque_value: 0.0,
             speed_value: 0,
             impulse_torque: "2.0".to_string(),
-            impulse_speed: "100".to_string(),
-            impulse_seconds: "3.0".to_string(),
+            impulse_speed: "1000".to_string(),
+            impulse_seconds: "3.5".to_string(),
+            impulse_steps: "3".to_string(),
+            auto_increment_impulse_torque: false,
             error_text: None,
             reset_flash_until: None,
             impulse_flash_until: None,
@@ -120,6 +131,13 @@ impl App {
                     self.error_text = Some(message);
                     changed = true;
                 }
+                WorkerUpdate::ImpulseFinished => {
+                    if self.auto_increment_impulse_torque {
+                        self.advance_impulse_torque();
+                    }
+                    self.impulse_flash_until = None;
+                    changed = true;
+                }
             }
         }
 
@@ -133,6 +151,7 @@ impl App {
         self.rf_enabled = false;
         self.torque_value = 0.0;
         self.speed_value = 0;
+        self.impulse_flash_until = None;
         self.send_command(WorkerCommand::StopAll);
     }
 
@@ -156,17 +175,87 @@ impl App {
         self.snapshot.status.inverter_on_ack
     }
 
+    pub fn impulse_active(&self) -> bool {
+        self.impulse_flash_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     pub fn start_impulse(&mut self, torque: f32, speed: i16, seconds: f32) {
         self.torque_value = 0.0;
         self.speed_value = 0;
-        self.send_command(WorkerCommand::SetTorque(0.0));
-        self.send_command(WorkerCommand::SetSpeed(0));
-        self.impulse_flash_until =
-            Some(Instant::now() + Duration::from_secs_f32(seconds.max(0.05)));
+        self.impulse_flash_until = Some(
+            Instant::now()
+                + Duration::from_secs_f32(seconds.max(0.05))
+                + Duration::from_millis(config::TORQUE_RAMP_DOWN_MS),
+        );
         self.send_command(WorkerCommand::TriggerImpulse {
             torque,
             speed,
             duration: Duration::from_secs_f32(seconds.max(0.05)),
         });
     }
+
+    pub fn start_stepped_impulse(&mut self, torque: f32, speed: i16, seconds: f32, steps: u32) {
+        self.torque_value = 0.0;
+        self.speed_value = 0;
+
+        let hold_duration = Duration::from_secs_f32(seconds.max(0.05));
+        let mut active_duration =
+            Duration::from_millis(config::TORQUE_RAMP_UP_MS + config::TORQUE_RAMP_DOWN_MS);
+        let middle_ramp = Duration::from_millis((config::TORQUE_RAMP_UP_MS / 2).max(1));
+        let steps = effective_step_count(torque, steps);
+
+        for step_index in 0..steps {
+            active_duration += hold_duration;
+            if step_index + 1 < steps {
+                let next_torque = (torque.clamp(0.0, MAX_IMPULSE_TORQUE) + (step_index + 1) as f32)
+                    .min(MAX_IMPULSE_TORQUE);
+                if next_torque >= HIGH_TORQUE_ZERO_PAUSE_THRESHOLD {
+                    active_duration += middle_ramp;
+                    active_duration += hold_duration;
+                    active_duration += middle_ramp;
+                } else {
+                    active_duration += middle_ramp;
+                }
+            }
+        }
+
+        self.impulse_flash_until = Some(Instant::now() + active_duration);
+        self.send_command(WorkerCommand::TriggerSteppedImpulse {
+            torque,
+            speed,
+            step_duration: hold_duration,
+            steps,
+        });
+    }
+
+    pub fn cancel_impulse(&mut self) {
+        self.torque_value = 0.0;
+        self.speed_value = 0;
+        self.impulse_flash_until = None;
+        self.send_command(WorkerCommand::CancelImpulse);
+    }
+
+    fn advance_impulse_torque(&mut self) {
+        let current = self
+            .impulse_torque
+            .parse::<f32>()
+            .ok()
+            .map(|value| value.round() as i32)
+            .unwrap_or(0);
+        let next = if (1..21).contains(&current) {
+            current + 1
+        } else if current == 21 {
+            1
+        } else {
+            1
+        };
+        self.impulse_torque = next.to_string();
+    }
+}
+
+fn effective_step_count(base_torque: f32, requested_steps: u32) -> u32 {
+    let base_torque = base_torque.clamp(0.0, MAX_IMPULSE_TORQUE);
+    let max_steps = (MAX_IMPULSE_TORQUE - base_torque).floor() as u32 + 1;
+    requested_steps.max(1).min(max_steps.max(1))
 }

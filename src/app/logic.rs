@@ -84,7 +84,18 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ImpulseSecondsChanged(value) => {
             app.impulse_seconds = sanitize_decimal_input(&value);
         }
+        Message::ImpulseStepsChanged(value) => {
+            app.impulse_steps = sanitize_integer_input(&value);
+        }
+        Message::AutoIncrementImpulseToggled(enabled) => {
+            app.auto_increment_impulse_torque = enabled;
+        }
         Message::FireImpulse => {
+            if app.impulse_active() {
+                app.cancel_impulse();
+                return Task::none();
+            }
+
             let torque = app.impulse_torque.parse::<f32>();
             let speed = app.impulse_speed.parse::<i16>();
             let seconds = app.impulse_seconds.parse::<f32>();
@@ -103,6 +114,33 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     app.start_impulse(torque, speed, seconds);
                 }
                 _ => app.error_text = Some("invalid impulse values".to_string()),
+            }
+        }
+        Message::FireSteppedImpulse => {
+            if app.impulse_active() {
+                app.cancel_impulse();
+                return Task::none();
+            }
+
+            let torque = app.impulse_torque.parse::<f32>();
+            let speed = app.impulse_speed.parse::<i16>();
+            let seconds = app.impulse_seconds.parse::<f32>();
+            let steps = app.impulse_steps.parse::<u32>();
+
+            match (torque, speed, seconds, steps) {
+                (Ok(torque), Ok(speed), Ok(seconds), Ok(steps)) if steps > 0 => {
+                    if !app.snapshot.status.system_ready {
+                        app.error_text = Some("cannot fire impulse before system ready".to_string());
+                        return Task::none();
+                    }
+                    if !app.inverter_ack_ready() {
+                        app.error_text =
+                            Some("cannot fire impulse before inverter on ack".to_string());
+                        return Task::none();
+                    }
+                    app.start_stepped_impulse(torque, speed, seconds, steps);
+                }
+                _ => app.error_text = Some("invalid stepped impulse values".to_string()),
             }
         }
         Message::ResetChart => {

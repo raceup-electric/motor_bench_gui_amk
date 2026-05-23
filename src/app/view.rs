@@ -14,6 +14,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let impulse_flashing = app
         .impulse_flash_until
         .is_some_and(|until| std::time::Instant::now() < until);
+    let impulse_button_label = if app.impulse_active() { "Stop" } else { "Fire" };
+    let stepped_impulse_button_label = if app.impulse_active() {
+        "Stop"
+    } else {
+        "Step Fire"
+    };
 
     let actions = row![
         checkbox("HV", app.hv_enabled).on_toggle(Message::HvToggled),
@@ -116,13 +122,30 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .on_input(Message::ImpulseSecondsChanged),
             ]
             .spacing(6),
-            button("Fire")
-                .on_press(Message::FireImpulse)
-                .style(move |_theme, status| flashing_button_style(
-                    status,
-                    impulse_flashing && flash_phase,
-                    Color::from_rgb8(0x2E, 0xD6, 0x7A),
-                )),
+            column![
+                text("Steps: number of torque levels"),
+                text_input("steps", &app.impulse_steps).on_input(Message::ImpulseStepsChanged),
+            ]
+            .spacing(6),
+            checkbox("Auto +1 torque after fire", app.auto_increment_impulse_torque)
+                .on_toggle(Message::AutoIncrementImpulseToggled),
+            row![
+                button(impulse_button_label)
+                    .on_press(Message::FireImpulse)
+                    .style(move |_theme, status| flashing_button_style(
+                        status,
+                        impulse_flashing && flash_phase,
+                        Color::from_rgb8(0x2E, 0xD6, 0x7A),
+                    )),
+                button(stepped_impulse_button_label)
+                    .on_press(Message::FireSteppedImpulse)
+                    .style(move |_theme, status| flashing_button_style(
+                        status,
+                        impulse_flashing && flash_phase,
+                        Color::from_rgb8(0x1F, 0x9C, 0xD2),
+                    )),
+            ]
+            .spacing(10),
         ]
         .spacing(10),
     ]

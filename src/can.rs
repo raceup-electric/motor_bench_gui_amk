@@ -15,6 +15,10 @@ const UI_PERIOD: Duration = Duration::from_millis(50);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(config::INVERTER_FRAME_TIMEOUT_MS);
 const RECONNECT_INTERVAL: Duration =
     Duration::from_millis(config::CAN_RECONNECT_INTERVAL_MS);
+const TORQUE_RAMP_UP_DURATION: Duration = Duration::from_millis(config::TORQUE_RAMP_UP_MS);
+const TORQUE_RAMP_DOWN_DURATION: Duration = Duration::from_millis(config::TORQUE_RAMP_DOWN_MS);
+const MAX_IMPULSE_TORQUE: f32 = 21.0;
+const HIGH_TORQUE_ZERO_PAUSE_THRESHOLD: f32 = 15.0;
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct ControlWord {
@@ -79,6 +83,7 @@ pub enum WorkerCommand {
     SetRf(bool),
     ResetError,
     StopAll,
+    CancelImpulse,
     SetTorque(f32),
     SetSpeed(i16),
     TriggerImpulse {
@@ -86,12 +91,19 @@ pub enum WorkerCommand {
         speed: i16,
         duration: Duration,
     },
+    TriggerSteppedImpulse {
+        torque: f32,
+        speed: i16,
+        step_duration: Duration,
+        steps: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum WorkerUpdate {
     Snapshot(FeedbackSnapshot),
     Error(String),
+    ImpulseFinished,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -118,6 +130,32 @@ struct Impulse {
     torque: f32,
     speed: i16,
     until: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SteppedImpulse {
+    start_torque: f32,
+    base_torque: f32,
+    speed: i16,
+    step_duration: Duration,
+    steps: u32,
+    started_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TorqueRamp {
+    start_torque: f32,
+    end_torque: f32,
+    started_at: Instant,
+    duration: Duration,
+    finish_action: RampFinishAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RampFinishAction {
+    None,
+    ShutdownDemand,
+    NotifyImpulseFinished,
 }
 
 #[derive(Debug, Default)]
@@ -149,6 +187,8 @@ fn run_worker(
     let mut feedback = RuntimeFeedback::default();
     let mut demand = Demand::default();
     let mut impulse = None;
+    let mut stepped_impulse = None;
+    let mut torque_ramp = None;
     let mut next_loop = Instant::now();
     let mut last_ui_push = Instant::now() - UI_PERIOD;
     let mut next_reconnect_at = Instant::now();
@@ -181,9 +221,33 @@ fn run_worker(
                     error_reset_until = Some(Instant::now() + Duration::from_millis(180));
                 }
                 WorkerCommand::StopAll => {
-                    demand = Demand::default();
+                    let current_torque =
+                        commanded_torque(Instant::now(), demand, impulse, stepped_impulse, torque_ramp);
+                    demand.speed = 0;
+                    demand.torque = 0.0;
                     impulse = None;
+                    stepped_impulse = None;
                     error_reset_until = None;
+                    if current_torque > 0.0 {
+                        torque_ramp = Some(TorqueRamp::new(
+                            current_torque,
+                            0.0,
+                            TORQUE_RAMP_DOWN_DURATION,
+                            RampFinishAction::ShutdownDemand,
+                        ));
+                    } else {
+                        demand = Demand::default();
+                        torque_ramp = None;
+                    }
+                }
+                WorkerCommand::CancelImpulse => {
+                    let current_torque =
+                        commanded_torque(Instant::now(), demand, impulse, stepped_impulse, torque_ramp);
+                    demand.speed = 0;
+                    demand.torque = 0.0;
+                    impulse = None;
+                    stepped_impulse = None;
+                    torque_ramp = ramp_to_zero(current_torque, RampFinishAction::None);
                 }
                 WorkerCommand::SetTorque(torque) => {
                     if !feedback.status.inverter_on_ack {
@@ -193,6 +257,7 @@ fn run_worker(
                             "cannot set torque before inverter on ack".to_string(),
                         );
                     } else {
+                        torque_ramp = None;
                         demand.torque = torque.max(0.0);
                     }
                 }
@@ -225,13 +290,66 @@ fn run_worker(
                             "cannot fire impulse before inverter on ack".to_string(),
                         );
                     } else {
+                        let target_torque = torque.clamp(0.0, MAX_IMPULSE_TORQUE);
                         demand.hv_requested = true;
                         demand.rf_requested = true;
+                        stepped_impulse = None;
+                        torque_ramp = Some(TorqueRamp::new(
+                            commanded_torque(
+                                Instant::now(),
+                                demand,
+                                impulse,
+                                stepped_impulse,
+                                torque_ramp,
+                            ),
+                            target_torque,
+                            TORQUE_RAMP_UP_DURATION,
+                            RampFinishAction::None,
+                        ));
                         impulse = Some(Impulse {
-                            torque: torque.max(0.0),
+                            torque: target_torque,
                             speed: speed.max(0),
                             until: Instant::now() + duration,
                         });
+                    }
+                }
+                WorkerCommand::TriggerSteppedImpulse {
+                    torque,
+                    speed,
+                    step_duration,
+                    steps,
+                } => {
+                    if !feedback.status.system_ready {
+                        report_error_once(
+                            updates,
+                            &mut last_error,
+                            "cannot fire impulse before system ready".to_string(),
+                        );
+                    } else if !feedback.status.inverter_on_ack {
+                        report_error_once(
+                            updates,
+                            &mut last_error,
+                            "cannot fire impulse before inverter on ack".to_string(),
+                        );
+                    } else {
+                        let base_torque = torque.clamp(0.0, MAX_IMPULSE_TORQUE);
+                        demand.hv_requested = true;
+                        demand.rf_requested = true;
+                        impulse = None;
+                        torque_ramp = None;
+                        stepped_impulse = Some(SteppedImpulse::new(
+                            commanded_torque(
+                                Instant::now(),
+                                demand,
+                                impulse,
+                                stepped_impulse,
+                                torque_ramp,
+                            ),
+                            base_torque,
+                            speed.max(0),
+                            step_duration,
+                            steps.max(1),
+                        ));
                     }
                 }
             }
@@ -257,12 +375,32 @@ fn run_worker(
 
         if let Some(active) = impulse {
             if Instant::now() >= active.until {
-                demand.torque = 0.0;
                 demand.speed = 0;
+                demand.torque = 0.0;
+                torque_ramp = ramp_to_zero(
+                    commanded_torque(Instant::now(), demand, impulse, stepped_impulse, torque_ramp),
+                    RampFinishAction::NotifyImpulseFinished,
+                );
                 impulse = None;
-            } else {
-                demand.torque = active.torque;
-                demand.speed = active.speed;
+            }
+        }
+
+        if stepped_impulse.is_some_and(|active| active.finished(Instant::now())) {
+            stepped_impulse = None;
+            let _ = updates.send(WorkerUpdate::ImpulseFinished);
+        }
+
+        if torque_ramp.is_some_and(|ramp| ramp.finished(Instant::now())) {
+            let finish_action = torque_ramp.map_or(RampFinishAction::None, |ramp| ramp.finish_action);
+            torque_ramp = None;
+            match finish_action {
+                RampFinishAction::None => {}
+                RampFinishAction::ShutdownDemand => {
+                    demand = Demand::default();
+                }
+                RampFinishAction::NotifyImpulseFinished => {
+                    let _ = updates.send(WorkerUpdate::ImpulseFinished);
+                }
             }
         }
 
@@ -287,8 +425,11 @@ fn run_worker(
         let error_reset_active = error_reset_until
             .is_some_and(|until| Instant::now() < until);
         let control = derive_control_word(demand, rf_allowed, error_reset_active);
-        let active_speed = if control.enable { demand.speed } else { 0 };
-        let active_torque = if control.enable { demand.torque } else { 0.0 };
+        let requested_speed = commanded_speed(Instant::now(), demand, impulse, stepped_impulse);
+        let requested_torque =
+            commanded_torque(Instant::now(), demand, impulse, stepped_impulse, torque_ramp);
+        let active_speed = if control.enable { requested_speed } else { 0 };
+        let active_torque = if control.enable { requested_torque } else { 0.0 };
 
         if let Some(active_socket) = socket.as_ref() {
             if let Err(error) = send_motor_command(active_socket, control, active_speed, active_torque)
@@ -373,6 +514,228 @@ fn derive_control_word(demand: Demand, rf_allowed: bool, error_reset_active: boo
     control.error_reset = error_reset_active;
 
     control
+}
+
+impl TorqueRamp {
+    fn new(
+        start_torque: f32,
+        end_torque: f32,
+        duration: Duration,
+        finish_action: RampFinishAction,
+    ) -> Self {
+        Self {
+            start_torque: start_torque.max(0.0),
+            end_torque: end_torque.max(0.0),
+            started_at: Instant::now(),
+            duration,
+            finish_action,
+        }
+    }
+
+    fn finished(&self, now: Instant) -> bool {
+        now >= self.started_at + self.duration
+    }
+
+    fn torque_at(&self, now: Instant) -> f32 {
+        if self.finished(now) {
+            return self.end_torque;
+        }
+
+        let progress = now.duration_since(self.started_at).as_secs_f32()
+            / self.duration.as_secs_f32().max(f32::EPSILON);
+        self.start_torque + (self.end_torque - self.start_torque) * progress.clamp(0.0, 1.0)
+    }
+}
+
+impl SteppedImpulse {
+    fn new(
+        start_torque: f32,
+        base_torque: f32,
+        speed: i16,
+        step_duration: Duration,
+        steps: u32,
+    ) -> Self {
+        let base_torque = base_torque.clamp(0.0, MAX_IMPULSE_TORQUE);
+        Self {
+            start_torque: start_torque.max(0.0),
+            base_torque,
+            speed,
+            step_duration,
+            steps: effective_step_count(base_torque, steps.max(1)),
+            started_at: Instant::now(),
+        }
+    }
+
+    fn step_ramp_duration() -> Duration {
+        Duration::from_millis((config::TORQUE_RAMP_UP_MS / 2).max(1))
+    }
+
+    fn step_torque(&self, step_index: u32) -> f32 {
+        (self.base_torque + step_index as f32).min(MAX_IMPULSE_TORQUE)
+    }
+
+    fn needs_zero_pause_before(&self, step_index: u32) -> bool {
+        step_index > 0 && self.step_torque(step_index) >= HIGH_TORQUE_ZERO_PAUSE_THRESHOLD
+    }
+
+    fn final_ramp_starts_at(&self) -> Duration {
+        let mut elapsed = TORQUE_RAMP_UP_DURATION;
+        for step_index in 0..self.steps {
+            elapsed += self.step_duration;
+            if step_index + 1 < self.steps {
+                let next_step = step_index + 1;
+                if self.needs_zero_pause_before(next_step) {
+                    elapsed += Self::step_ramp_duration();
+                    elapsed += self.step_duration;
+                    elapsed += Self::step_ramp_duration();
+                } else {
+                    elapsed += Self::step_ramp_duration();
+                }
+            }
+        }
+        elapsed
+    }
+
+    fn total_duration(&self) -> Duration {
+        self.final_ramp_starts_at() + TORQUE_RAMP_DOWN_DURATION
+    }
+
+    fn finished(&self, now: Instant) -> bool {
+        now >= self.started_at + self.total_duration()
+    }
+
+    fn speed_at(&self, now: Instant) -> i16 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed < self.final_ramp_starts_at() {
+            self.speed
+        } else {
+            0
+        }
+    }
+
+    fn torque_at(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+
+        if elapsed <= TORQUE_RAMP_UP_DURATION {
+            return lerp_torque(
+                self.start_torque,
+                self.step_torque(0),
+                elapsed,
+                TORQUE_RAMP_UP_DURATION,
+            );
+        }
+
+        let mut cursor = TORQUE_RAMP_UP_DURATION;
+        for step_index in 0..self.steps {
+            let torque = self.step_torque(step_index);
+            let hold_end = cursor + self.step_duration;
+            if elapsed <= hold_end {
+                return torque;
+            }
+            cursor = hold_end;
+
+            if step_index + 1 < self.steps {
+                let next_step = step_index + 1;
+                let next_torque = self.step_torque(next_step);
+                let ramp_duration = Self::step_ramp_duration();
+
+                if self.needs_zero_pause_before(next_step) {
+                    let ramp_to_zero_end = cursor + ramp_duration;
+                    if elapsed <= ramp_to_zero_end {
+                        return lerp_torque(torque, 0.0, elapsed - cursor, ramp_duration);
+                    }
+                    cursor = ramp_to_zero_end;
+
+                    let zero_hold_end = cursor + self.step_duration;
+                    if elapsed <= zero_hold_end {
+                        return 0.0;
+                    }
+                    cursor = zero_hold_end;
+
+                    let ramp_up_end = cursor + ramp_duration;
+                    if elapsed <= ramp_up_end {
+                        return lerp_torque(0.0, next_torque, elapsed - cursor, ramp_duration);
+                    }
+                    cursor = ramp_up_end;
+                } else {
+                    let ramp_end = cursor + ramp_duration;
+                    if elapsed <= ramp_end {
+                        return lerp_torque(torque, next_torque, elapsed - cursor, ramp_duration);
+                    }
+                    cursor = ramp_end;
+                }
+            }
+        }
+
+        let last_torque = self.step_torque(self.steps - 1);
+        let ramp_down_elapsed = elapsed.saturating_sub(cursor);
+        if ramp_down_elapsed >= TORQUE_RAMP_DOWN_DURATION {
+            0.0
+        } else {
+            lerp_torque(last_torque, 0.0, ramp_down_elapsed, TORQUE_RAMP_DOWN_DURATION)
+        }
+    }
+}
+
+fn ramp_to_zero(current_torque: f32, finish_action: RampFinishAction) -> Option<TorqueRamp> {
+    if current_torque <= 0.0 {
+        None
+    } else {
+        Some(TorqueRamp::new(
+            current_torque,
+            0.0,
+            TORQUE_RAMP_DOWN_DURATION,
+            finish_action,
+        ))
+    }
+}
+
+fn commanded_torque(
+    now: Instant,
+    demand: Demand,
+    impulse: Option<Impulse>,
+    stepped_impulse: Option<SteppedImpulse>,
+    torque_ramp: Option<TorqueRamp>,
+) -> f32 {
+    if let Some(ramp) = torque_ramp {
+        ramp.torque_at(now)
+    } else if let Some(active) = stepped_impulse {
+        active.torque_at(now)
+    } else if let Some(active) = impulse {
+        active.torque
+    } else {
+        demand.torque
+    }
+}
+
+fn commanded_speed(
+    now: Instant,
+    demand: Demand,
+    impulse: Option<Impulse>,
+    stepped_impulse: Option<SteppedImpulse>,
+) -> i16 {
+    if let Some(active) = stepped_impulse {
+        active.speed_at(now)
+    } else if let Some(active) = impulse {
+        active.speed
+    } else {
+        demand.speed
+    }
+}
+
+fn lerp_torque(start: f32, end: f32, elapsed: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() {
+        return end;
+    }
+
+    let progress = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+    start + (end - start) * progress
+}
+
+fn effective_step_count(base_torque: f32, requested_steps: u32) -> u32 {
+    let base_torque = base_torque.clamp(0.0, MAX_IMPULSE_TORQUE);
+    let max_steps = (MAX_IMPULSE_TORQUE - base_torque).floor() as u32 + 1;
+    requested_steps.max(1).min(max_steps.max(1))
 }
 
 fn read_feedback_frames(
