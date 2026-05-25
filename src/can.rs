@@ -228,7 +228,7 @@ fn run_worker(
                     impulse = None;
                     stepped_impulse = None;
                     error_reset_until = None;
-                    if current_torque > 0.0 {
+                    if current_torque.abs() > f32::EPSILON {
                         torque_ramp = Some(TorqueRamp::new(
                             current_torque,
                             0.0,
@@ -258,7 +258,7 @@ fn run_worker(
                         );
                     } else {
                         torque_ramp = None;
-                        demand.torque = torque.max(0.0);
+                        demand.torque = clamp_command_torque(torque);
                     }
                 }
                 WorkerCommand::SetSpeed(speed) => {
@@ -290,7 +290,7 @@ fn run_worker(
                             "cannot fire impulse before inverter on ack".to_string(),
                         );
                     } else {
-                        let target_torque = torque.clamp(0.0, MAX_IMPULSE_TORQUE);
+                        let target_torque = clamp_command_torque(torque);
                         demand.hv_requested = true;
                         demand.rf_requested = true;
                         stepped_impulse = None;
@@ -332,7 +332,7 @@ fn run_worker(
                             "cannot fire impulse before inverter on ack".to_string(),
                         );
                     } else {
-                        let base_torque = torque.clamp(0.0, MAX_IMPULSE_TORQUE);
+                        let base_torque = clamp_command_torque(torque);
                         demand.hv_requested = true;
                         demand.rf_requested = true;
                         impulse = None;
@@ -524,8 +524,8 @@ impl TorqueRamp {
         finish_action: RampFinishAction,
     ) -> Self {
         Self {
-            start_torque: start_torque.max(0.0),
-            end_torque: end_torque.max(0.0),
+            start_torque: clamp_command_torque(start_torque),
+            end_torque: clamp_command_torque(end_torque),
             started_at: Instant::now(),
             duration,
             finish_action,
@@ -555,9 +555,9 @@ impl SteppedImpulse {
         step_duration: Duration,
         steps: u32,
     ) -> Self {
-        let base_torque = base_torque.clamp(0.0, MAX_IMPULSE_TORQUE);
+        let base_torque = clamp_command_torque(base_torque);
         Self {
-            start_torque: start_torque.max(0.0),
+            start_torque: clamp_command_torque(start_torque),
             base_torque,
             speed,
             step_duration,
@@ -571,11 +571,13 @@ impl SteppedImpulse {
     }
 
     fn step_torque(&self, step_index: u32) -> f32 {
-        (self.base_torque + step_index as f32).min(MAX_IMPULSE_TORQUE)
+        let direction = if self.base_torque < 0.0 { -1.0 } else { 1.0 };
+        clamp_command_torque(self.base_torque + direction * step_index as f32)
     }
 
     fn needs_zero_pause_before(&self, step_index: u32) -> bool {
-        step_index > 0 && self.step_torque(step_index) >= HIGH_TORQUE_ZERO_PAUSE_THRESHOLD
+        step_index > 0
+            && self.step_torque(step_index).abs() >= HIGH_TORQUE_ZERO_PAUSE_THRESHOLD
     }
 
     fn final_ramp_starts_at(&self) -> Duration {
@@ -678,7 +680,7 @@ impl SteppedImpulse {
 }
 
 fn ramp_to_zero(current_torque: f32, finish_action: RampFinishAction) -> Option<TorqueRamp> {
-    if current_torque <= 0.0 {
+    if current_torque.abs() <= f32::EPSILON {
         None
     } else {
         Some(TorqueRamp::new(
@@ -733,7 +735,7 @@ fn lerp_torque(start: f32, end: f32, elapsed: Duration, duration: Duration) -> f
 }
 
 fn effective_step_count(base_torque: f32, requested_steps: u32) -> u32 {
-    let base_torque = base_torque.clamp(0.0, MAX_IMPULSE_TORQUE);
+    let base_torque = clamp_command_torque(base_torque).abs();
     let max_steps = (MAX_IMPULSE_TORQUE - base_torque).floor() as u32 + 1;
     requested_steps.max(1).min(max_steps.max(1))
 }
@@ -810,16 +812,30 @@ fn write_frame(socket: &CanSocket, id: u32, payload: &[u8]) -> Result<()> {
 
 fn encode_motor_frame(control: ControlWord, speed: i16, torque: f32) -> [u8; 8] {
     let mut obj = bindings::can_0x188_VCUInvFR_obj_t { payload: 0 };
+    let (positive_torque, negative_torque) = split_command_torque(torque);
     unsafe {
         bindings::encode_can_0x188_AMK_bInverterOn(&mut obj, control.inverter_on as u8);
         bindings::encode_can_0x188_AMK_bDcOn(&mut obj, control.dc_on as u8);
         bindings::encode_can_0x188_AMK_bEnable(&mut obj, control.enable as u8);
         bindings::encode_can_0x188_AMK_bErrorReset(&mut obj, control.error_reset as u8);
         bindings::encode_can_0x188_TargetVel(&mut obj, speed);
-        bindings::encode_can_0x188_PosTorq(&mut obj, torque as f64);
-        bindings::encode_can_0x188_NegTorq(&mut obj, 0.0);
+        bindings::encode_can_0x188_PosTorq(&mut obj, positive_torque);
+        bindings::encode_can_0x188_NegTorq(&mut obj, negative_torque);
     }
     obj.payload.to_le_bytes()
+}
+
+fn clamp_command_torque(torque: f32) -> f32 {
+    torque.clamp(-MAX_IMPULSE_TORQUE, MAX_IMPULSE_TORQUE)
+}
+
+fn split_command_torque(torque: f32) -> (f64, f64) {
+    let torque = clamp_command_torque(torque) as f64;
+    if torque < 0.0 {
+        (0.0, torque)
+    } else {
+        (torque, 0.0)
+    }
 }
 
 fn decode_feedback_1(frame: &CanFrame, feedback: &mut RuntimeFeedback) {

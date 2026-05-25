@@ -203,14 +203,16 @@ impl App {
         let mut active_duration =
             Duration::from_millis(config::TORQUE_RAMP_UP_MS + config::TORQUE_RAMP_DOWN_MS);
         let middle_ramp = Duration::from_millis((config::TORQUE_RAMP_UP_MS / 2).max(1));
-        let steps = effective_step_count(torque, steps);
+        let base_torque = clamp_impulse_torque(torque);
+        let direction = if base_torque < 0.0 { -1.0 } else { 1.0 };
+        let steps = effective_step_count(base_torque, steps);
 
         for step_index in 0..steps {
             active_duration += hold_duration;
             if step_index + 1 < steps {
-                let next_torque = (torque.clamp(0.0, MAX_IMPULSE_TORQUE) + (step_index + 1) as f32)
-                    .min(MAX_IMPULSE_TORQUE);
-                if next_torque >= HIGH_TORQUE_ZERO_PAUSE_THRESHOLD {
+                let next_torque =
+                    clamp_impulse_torque(base_torque + direction * (step_index + 1) as f32);
+                if next_torque.abs() >= HIGH_TORQUE_ZERO_PAUSE_THRESHOLD {
                     active_duration += middle_ramp;
                     active_duration += hold_duration;
                     active_duration += middle_ramp;
@@ -255,7 +257,11 @@ impl App {
 }
 
 fn effective_step_count(base_torque: f32, requested_steps: u32) -> u32 {
-    let base_torque = base_torque.clamp(0.0, MAX_IMPULSE_TORQUE);
+    let base_torque = clamp_impulse_torque(base_torque).abs();
     let max_steps = (MAX_IMPULSE_TORQUE - base_torque).floor() as u32 + 1;
     requested_steps.max(1).min(max_steps.max(1))
+}
+
+fn clamp_impulse_torque(torque: f32) -> f32 {
+    torque.clamp(-MAX_IMPULSE_TORQUE, MAX_IMPULSE_TORQUE)
 }

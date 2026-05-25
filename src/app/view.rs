@@ -78,8 +78,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .width(Length::Fill);
 
     let torque_controls = column![
-        text(format!("Positive Torque: {:.1}", app.torque_value)),
-        slider(0.0..=21.0, app.torque_value, Message::TorqueChanged)
+        text(format!("Torque: {:.1}", app.torque_value)),
+        slider(-21.0..=21.0, app.torque_value, Message::TorqueChanged)
             .step(0.1_f32)
             .width(280),
     ]
@@ -107,7 +107,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         text("Impulse"),
         column![
             column![
-                text("Torque: positive torque request"),
+                text("Torque: signed torque request"),
                 text_input("torque", &app.impulse_torque).on_input(Message::ImpulseTorqueChanged),
             ]
             .spacing(6),

@@ -76,7 +76,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::ImpulseTorqueChanged(value) => {
-            app.impulse_torque = sanitize_decimal_input(&value);
+            app.impulse_torque = sanitize_signed_decimal_input(&value);
         }
         Message::ImpulseSpeedChanged(value) => {
             app.impulse_speed = sanitize_integer_input(&value);
@@ -251,6 +251,26 @@ fn sanitize_decimal_input(input: &str) -> String {
 
     for ch in input.chars() {
         if ch.is_ascii_digit() {
+            out.push(ch);
+        } else if ch == '.' && !seen_dot {
+            out.push(ch);
+            seen_dot = true;
+        }
+    }
+
+    out
+}
+
+fn sanitize_signed_decimal_input(input: &str) -> String {
+    let mut out = String::new();
+    let mut seen_dot = false;
+    let mut seen_sign = false;
+
+    for ch in input.chars() {
+        if ch == '-' && !seen_sign && out.is_empty() {
+            out.push(ch);
+            seen_sign = true;
+        } else if ch.is_ascii_digit() {
             out.push(ch);
         } else if ch == '.' && !seen_dot {
             out.push(ch);
