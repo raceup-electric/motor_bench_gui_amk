@@ -13,8 +13,7 @@ use crate::config;
 const LOOP_PERIOD: Duration = Duration::from_millis(10);
 const UI_PERIOD: Duration = Duration::from_millis(50);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(config::INVERTER_FRAME_TIMEOUT_MS);
-const RECONNECT_INTERVAL: Duration =
-    Duration::from_millis(config::CAN_RECONNECT_INTERVAL_MS);
+const RECONNECT_INTERVAL: Duration = Duration::from_millis(config::CAN_RECONNECT_INTERVAL_MS);
 const TORQUE_RAMP_UP_DURATION: Duration = Duration::from_millis(config::TORQUE_RAMP_UP_MS);
 const TORQUE_RAMP_DOWN_DURATION: Duration = Duration::from_millis(config::TORQUE_RAMP_DOWN_MS);
 const MAX_IMPULSE_TORQUE: f32 = 21.0;
@@ -45,9 +44,23 @@ pub struct FeedbackSnapshot {
     pub hv_requested: bool,
     pub rf_requested: bool,
     pub actual_velocity: i16,
-    pub voltage: i16,
-    pub current: i16,
-    pub error_info: u16,
+    pub actual_torque: f32,
+    pub id: i16,
+    pub iq: i16,
+    pub isd: i32,
+    pub isq: i32,
+    pub actual_power: i32,
+    pub kt: f32,
+    pub motor_temp: f32,
+    pub inverter_temp: f32,
+    pub igbt_temp: f32,
+    pub voltage: u16,
+    pub conv_peak_current: f32,
+    pub nominal_torque: f32,
+    pub error_code: u16,
+    pub error_info1: u16,
+    pub error_info2: u16,
+    pub error_info3: u16,
     pub target_speed: i16,
     pub positive_torque: f32,
     pub status: StatusWord,
@@ -63,9 +76,23 @@ impl Default for FeedbackSnapshot {
             hv_requested: false,
             rf_requested: false,
             actual_velocity: 0,
+            actual_torque: 0.0,
+            id: 0,
+            iq: 0,
+            isd: 0,
+            isq: 0,
+            actual_power: 0,
+            kt: 0.0,
+            motor_temp: 0.0,
+            inverter_temp: 0.0,
+            igbt_temp: 0.0,
             voltage: 0,
-            current: 0,
-            error_info: 0,
+            conv_peak_current: 0.0,
+            nominal_torque: 0.0,
+            error_code: 0,
+            error_info1: 0,
+            error_info2: 0,
+            error_info3: 0,
             target_speed: 0,
             positive_torque: 0.0,
             status: StatusWord::default(),
@@ -81,6 +108,7 @@ impl Default for FeedbackSnapshot {
 pub enum WorkerCommand {
     SetHv(bool),
     SetRf(bool),
+    SetControlBit(ControlBit, bool),
     ResetError,
     StopAll,
     CancelImpulse,
@@ -97,6 +125,14 @@ pub enum WorkerCommand {
         step_duration: Duration,
         steps: u32,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ControlBit {
+    InverterOn,
+    DcOn,
+    Enable,
+    ErrorReset,
 }
 
 #[derive(Debug, Clone)]
@@ -161,25 +197,41 @@ enum RampFinishAction {
 #[derive(Debug, Default)]
 struct RuntimeFeedback {
     actual_velocity: i16,
-    voltage: i16,
-    current: i16,
-    error_info: u16,
+    actual_torque: f32,
+    id: i16,
+    iq: i16,
+    isd: i32,
+    isq: i32,
+    actual_power: i32,
+    kt: f32,
+    motor_temp: f32,
+    inverter_temp: f32,
+    igbt_temp: f32,
+    voltage: u16,
+    conv_peak_current: f32,
+    nominal_torque: f32,
+    error_code: u16,
+    error_info1: u16,
+    error_info2: u16,
+    error_info3: u16,
     status: StatusWord,
     last_frame_at: Option<Instant>,
 }
 
 pub fn spawn_worker(
     can_interface: String,
+    test_mode: bool,
     commands: Receiver<WorkerCommand>,
     updates: Sender<WorkerUpdate>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        run_worker(can_interface, commands, &updates);
+        run_worker(can_interface, test_mode, commands, &updates);
     })
 }
 
 fn run_worker(
     can_interface: String,
+    test_mode: bool,
     commands: Receiver<WorkerCommand>,
     updates: &Sender<WorkerUpdate>,
 ) {
@@ -189,6 +241,7 @@ fn run_worker(
     let mut impulse = None;
     let mut stepped_impulse = None;
     let mut torque_ramp = None;
+    let mut manual_control = ControlWord::default();
     let mut next_loop = Instant::now();
     let mut last_ui_push = Instant::now() - UI_PERIOD;
     let mut next_reconnect_at = Instant::now();
@@ -199,7 +252,10 @@ fn run_worker(
         while let Ok(command) = commands.try_recv() {
             match command {
                 WorkerCommand::SetHv(enabled) => {
-                    if enabled && !feedback.status.system_ready {
+                    if test_mode {
+                        demand.hv_requested = enabled;
+                        manual_control.dc_on = enabled;
+                    } else if enabled && !feedback.status.system_ready {
                         demand.hv_requested = false;
                         demand.rf_requested = false;
                         report_error_once(
@@ -212,17 +268,46 @@ fn run_worker(
                     }
                     if !demand.hv_requested {
                         demand.rf_requested = false;
+                        if test_mode {
+                            manual_control.inverter_on = false;
+                            manual_control.enable = false;
+                        }
                     }
                 }
                 WorkerCommand::SetRf(enabled) => {
                     demand.rf_requested = enabled;
+                    if test_mode {
+                        manual_control.inverter_on = enabled;
+                        manual_control.enable = enabled;
+                    }
+                }
+                WorkerCommand::SetControlBit(bit, enabled) => {
+                    if test_mode {
+                        match bit {
+                            ControlBit::InverterOn => manual_control.inverter_on = enabled,
+                            ControlBit::DcOn => manual_control.dc_on = enabled,
+                            ControlBit::Enable => manual_control.enable = enabled,
+                            ControlBit::ErrorReset => manual_control.error_reset = enabled,
+                        }
+                    } else {
+                        report_error_once(
+                            updates,
+                            &mut last_error,
+                            "manual control bits require --test-mode".to_string(),
+                        );
+                    }
                 }
                 WorkerCommand::ResetError => {
                     error_reset_until = Some(Instant::now() + Duration::from_millis(180));
                 }
                 WorkerCommand::StopAll => {
-                    let current_torque =
-                        commanded_torque(Instant::now(), demand, impulse, stepped_impulse, torque_ramp);
+                    let current_torque = commanded_torque(
+                        Instant::now(),
+                        demand,
+                        impulse,
+                        stepped_impulse,
+                        torque_ramp,
+                    );
                     demand.speed = 0;
                     demand.torque = 0.0;
                     impulse = None;
@@ -239,10 +324,18 @@ fn run_worker(
                         demand = Demand::default();
                         torque_ramp = None;
                     }
+                    if test_mode {
+                        manual_control = ControlWord::default();
+                    }
                 }
                 WorkerCommand::CancelImpulse => {
-                    let current_torque =
-                        commanded_torque(Instant::now(), demand, impulse, stepped_impulse, torque_ramp);
+                    let current_torque = commanded_torque(
+                        Instant::now(),
+                        demand,
+                        impulse,
+                        stepped_impulse,
+                        torque_ramp,
+                    );
                     demand.speed = 0;
                     demand.torque = 0.0;
                     impulse = None;
@@ -250,7 +343,7 @@ fn run_worker(
                     torque_ramp = ramp_to_zero(current_torque, RampFinishAction::None);
                 }
                 WorkerCommand::SetTorque(torque) => {
-                    if !feedback.status.inverter_on_ack {
+                    if !test_mode && !feedback.status.inverter_on_ack {
                         report_error_once(
                             updates,
                             &mut last_error,
@@ -262,7 +355,7 @@ fn run_worker(
                     }
                 }
                 WorkerCommand::SetSpeed(speed) => {
-                    if !feedback.status.inverter_on_ack {
+                    if !test_mode && !feedback.status.inverter_on_ack {
                         report_error_once(
                             updates,
                             &mut last_error,
@@ -378,7 +471,13 @@ fn run_worker(
                 demand.speed = 0;
                 demand.torque = 0.0;
                 torque_ramp = ramp_to_zero(
-                    commanded_torque(Instant::now(), demand, impulse, stepped_impulse, torque_ramp),
+                    commanded_torque(
+                        Instant::now(),
+                        demand,
+                        impulse,
+                        stepped_impulse,
+                        torque_ramp,
+                    ),
                     RampFinishAction::NotifyImpulseFinished,
                 );
                 impulse = None;
@@ -391,7 +490,8 @@ fn run_worker(
         }
 
         if torque_ramp.is_some_and(|ramp| ramp.finished(Instant::now())) {
-            let finish_action = torque_ramp.map_or(RampFinishAction::None, |ramp| ramp.finish_action);
+            let finish_action =
+                torque_ramp.map_or(RampFinishAction::None, |ramp| ramp.finish_action);
             torque_ramp = None;
             match finish_action {
                 RampFinishAction::None => {}
@@ -406,7 +506,11 @@ fn run_worker(
 
         if let Some(active_socket) = socket.as_ref() {
             if let Err(error) = read_feedback_frames(active_socket, &mut feedback) {
-                report_error_once(updates, &mut last_error, format!("read CAN frame: {error:#}"));
+                report_error_once(
+                    updates,
+                    &mut last_error,
+                    format!("read CAN frame: {error:#}"),
+                );
                 socket = None;
                 mark_feedback_disconnected(&mut feedback);
                 next_reconnect_at = Instant::now() + RECONNECT_INTERVAL;
@@ -422,17 +526,32 @@ fn run_worker(
 
         let hv_ready = feedback.status.hv_on_ack || feedback.status.hv_on;
         let rf_allowed = demand.hv_requested && connected;
-        let error_reset_active = error_reset_until
-            .is_some_and(|until| Instant::now() < until);
-        let control = derive_control_word(demand, rf_allowed, error_reset_active);
+        let error_reset_active = error_reset_until.is_some_and(|until| Instant::now() < until);
+        let control = if test_mode {
+            let mut control = manual_control;
+            control.error_reset |= error_reset_active;
+            control
+        } else {
+            derive_control_word(demand, rf_allowed, error_reset_active)
+        };
         let requested_speed = commanded_speed(Instant::now(), demand, impulse, stepped_impulse);
-        let requested_torque =
-            commanded_torque(Instant::now(), demand, impulse, stepped_impulse, torque_ramp);
+        let requested_torque = commanded_torque(
+            Instant::now(),
+            demand,
+            impulse,
+            stepped_impulse,
+            torque_ramp,
+        );
         let active_speed = if control.enable { requested_speed } else { 0 };
-        let active_torque = if control.enable { requested_torque } else { 0.0 };
+        let active_torque = if control.enable {
+            requested_torque
+        } else {
+            0.0
+        };
 
         if let Some(active_socket) = socket.as_ref() {
-            if let Err(error) = send_motor_command(active_socket, control, active_speed, active_torque)
+            if let Err(error) =
+                send_motor_command(active_socket, control, active_speed, active_torque)
             {
                 report_error_once(
                     updates,
@@ -469,9 +588,23 @@ fn run_worker(
                 hv_requested: demand.hv_requested,
                 rf_requested: demand.rf_requested,
                 actual_velocity: feedback.actual_velocity,
+                actual_torque: feedback.actual_torque,
+                id: feedback.id,
+                iq: feedback.iq,
+                isd: feedback.isd,
+                isq: feedback.isq,
+                actual_power: feedback.actual_power,
+                kt: feedback.kt,
+                motor_temp: feedback.motor_temp,
+                inverter_temp: feedback.inverter_temp,
+                igbt_temp: feedback.igbt_temp,
                 voltage: feedback.voltage,
-                current: feedback.current,
-                error_info: feedback.error_info,
+                conv_peak_current: feedback.conv_peak_current,
+                nominal_torque: feedback.nominal_torque,
+                error_code: feedback.error_code,
+                error_info1: feedback.error_info1,
+                error_info2: feedback.error_info2,
+                error_info3: feedback.error_info3,
                 target_speed: active_speed,
                 positive_torque: active_torque,
                 status: feedback.status,
@@ -576,8 +709,7 @@ impl SteppedImpulse {
     }
 
     fn needs_zero_pause_before(&self, step_index: u32) -> bool {
-        step_index > 0
-            && self.step_torque(step_index).abs() >= HIGH_TORQUE_ZERO_PAUSE_THRESHOLD
+        step_index > 0 && self.step_torque(step_index).abs() >= HIGH_TORQUE_ZERO_PAUSE_THRESHOLD
     }
 
     fn final_ramp_starts_at(&self) -> Duration {
@@ -674,7 +806,12 @@ impl SteppedImpulse {
         if ramp_down_elapsed >= TORQUE_RAMP_DOWN_DURATION {
             0.0
         } else {
-            lerp_torque(last_torque, 0.0, ramp_down_elapsed, TORQUE_RAMP_DOWN_DURATION)
+            lerp_torque(
+                last_torque,
+                0.0,
+                ramp_down_elapsed,
+                TORQUE_RAMP_DOWN_DURATION,
+            )
         }
     }
 }
@@ -740,21 +877,22 @@ fn effective_step_count(base_torque: f32, requested_steps: u32) -> u32 {
     requested_steps.max(1).min(max_steps.max(1))
 }
 
-fn read_feedback_frames(
-    socket: &CanSocket,
-    feedback: &mut RuntimeFeedback,
-) -> Result<()> {
+fn read_feedback_frames(socket: &CanSocket, feedback: &mut RuntimeFeedback) -> Result<()> {
     loop {
         match socket.read_frame() {
             Ok(frame) => {
                 let raw_id = frame.raw_id();
-                if raw_id == config::FR_FEEDBACK_1_CAN_ID {
-                    decode_feedback_1(&frame, feedback);
-                    feedback.last_frame_at = Some(Instant::now());
-                } else if raw_id == config::FR_FEEDBACK_2_CAN_ID {
-                    decode_feedback_2(&frame, feedback);
-                    feedback.last_frame_at = Some(Instant::now());
+                match raw_id {
+                    config::STATUSWORD_CAN_ID => decode_statusword(&frame, feedback),
+                    config::STATUSWORD_ERRORS_CAN_ID => decode_statusword_errors(&frame, feedback),
+                    config::ACTUAL_VALUES_CAN_ID => decode_actual_values(&frame, feedback),
+                    config::ACTUAL_VALUES_2_CAN_ID => decode_actual_values_2(&frame, feedback),
+                    config::MID_FREQ_CAN_ID => decode_mid_freq(&frame, feedback),
+                    config::LOW_FREQ_CAN_ID => decode_low_freq(&frame, feedback),
+                    config::LOG_CAN_ID => decode_log(&frame, feedback),
+                    _ => continue,
                 }
+                feedback.last_frame_at = Some(Instant::now());
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(error) => return Err(error).context("read CAN frame"),
@@ -775,9 +913,23 @@ fn open_socket(can_interface: &str) -> Result<CanSocket> {
 
 fn mark_feedback_disconnected(feedback: &mut RuntimeFeedback) {
     feedback.actual_velocity = 0;
+    feedback.actual_torque = 0.0;
+    feedback.id = 0;
+    feedback.iq = 0;
+    feedback.isd = 0;
+    feedback.isq = 0;
+    feedback.actual_power = 0;
+    feedback.kt = 0.0;
+    feedback.motor_temp = 0.0;
+    feedback.inverter_temp = 0.0;
+    feedback.igbt_temp = 0.0;
     feedback.voltage = 0;
-    feedback.current = 0;
-    feedback.error_info = 0;
+    feedback.conv_peak_current = 0.0;
+    feedback.nominal_torque = 0.0;
+    feedback.error_code = 0;
+    feedback.error_info1 = 0;
+    feedback.error_info2 = 0;
+    feedback.error_info3 = 0;
     feedback.status = StatusWord::default();
     feedback.last_frame_at = None;
 }
@@ -801,8 +953,20 @@ fn send_motor_command(
     speed: i16,
     torque: f32,
 ) -> Result<()> {
-    let payload = encode_motor_frame(control, speed, torque);
-    write_frame(socket, config::FR_COMMAND_CAN_ID, &payload).context("send inverter command")
+    let control_payload = encode_control_word(control);
+    let setpoint_payload = encode_setpoint_frame(speed, torque);
+    write_frame(
+        socket,
+        config::CONTROL_WORD_CAN_ID,
+        &control_payload[..config::CONTROL_WORD_CAN_DLC],
+    )
+    .context("send control word")?;
+    write_frame(
+        socket,
+        config::SETPOINT_CAN_ID,
+        &setpoint_payload[..config::SETPOINT_CAN_DLC],
+    )
+    .context("send setpoint")
 }
 
 fn write_frame(socket: &CanSocket, id: u32, payload: &[u8]) -> Result<()> {
@@ -810,27 +974,99 @@ fn write_frame(socket: &CanSocket, id: u32, payload: &[u8]) -> Result<()> {
     socket.write_frame(&frame).context("write CAN frame")
 }
 
-fn encode_motor_frame(control: ControlWord, speed: i16, torque: f32) -> [u8; 8] {
-    let mut obj = bindings::can_0x188_VCUInvFR_obj_t { payload: 0 };
-    let (positive_torque, negative_torque) = split_command_torque(torque);
-    unsafe {
-        bindings::encode_can_0x188_AMK_bInverterOn(&mut obj, control.inverter_on as u8);
-        bindings::encode_can_0x188_AMK_bDcOn(&mut obj, control.dc_on as u8);
-        bindings::encode_can_0x188_AMK_bEnable(&mut obj, control.enable as u8);
-        bindings::encode_can_0x188_AMK_bErrorReset(&mut obj, control.error_reset as u8);
-        bindings::encode_can_0x188_TargetVel(&mut obj, speed);
-        bindings::encode_can_0x188_PosTorq(&mut obj, positive_torque);
-        bindings::encode_can_0x188_NegTorq(&mut obj, negative_torque);
+fn encode_control_word(control: ControlWord) -> [u8; 8] {
+    match config::CONTROLLED_INVERTER {
+        config::InverterPosition::Fr => {
+            let mut obj = bindings::can1_can_ControlWordFR_obj_t { payload: 0 };
+            unsafe {
+                bindings::can1_encode_ControlWordFR_set_inverter_on_fr(&mut obj, control.inverter_on as u8);
+                bindings::can1_encode_ControlWordFR_set_dc_on_fr(&mut obj, control.dc_on as u8);
+                bindings::can1_encode_ControlWordFR_set_enable_fr(&mut obj, control.enable as u8);
+                bindings::can1_encode_ControlWordFR_set_error_reset_fr(&mut obj, control.error_reset as u8);
+            }
+            payload_from_u16(obj.payload)
+        }
+        config::InverterPosition::Fl => {
+            let mut obj = bindings::can1_can_ControlWordFL_obj_t { payload: 0 };
+            unsafe {
+                bindings::can1_encode_ControlWordFL_set_inverter_on_fl(&mut obj, control.inverter_on as u8);
+                bindings::can1_encode_ControlWordFL_set_dc_on_fl(&mut obj, control.dc_on as u8);
+                bindings::can1_encode_ControlWordFL_set_enable_fl(&mut obj, control.enable as u8);
+                bindings::can1_encode_ControlWordFL_set_error_reset_fl(&mut obj, control.error_reset as u8);
+            }
+            payload_from_u16(obj.payload)
+        }
+        config::InverterPosition::Rl => {
+            let mut obj = bindings::can1_can_ControlWordRL_obj_t { payload: 0 };
+            unsafe {
+                bindings::can1_encode_ControlWordRL_set_inverter_on_rl(&mut obj, control.inverter_on as u8);
+                bindings::can1_encode_ControlWordRL_set_dc_on_rl(&mut obj, control.dc_on as u8);
+                bindings::can1_encode_ControlWordRL_set_enable_rl(&mut obj, control.enable as u8);
+                bindings::can1_encode_ControlWordRL_set_error_reset_rl(&mut obj, control.error_reset as u8);
+            }
+            payload_from_u16(obj.payload)
+        }
+        config::InverterPosition::Rr => {
+            let mut obj = bindings::can1_can_ControlWordRR_obj_t { payload: 0 };
+            unsafe {
+                bindings::can1_encode_ControlWordRR_set_inverter_on_rr(&mut obj, control.inverter_on as u8);
+                bindings::can1_encode_ControlWordRR_set_dc_on_rr(&mut obj, control.dc_on as u8);
+                bindings::can1_encode_ControlWordRR_set_enable_rr(&mut obj, control.enable as u8);
+                bindings::can1_encode_ControlWordRR_set_error_reset_rr(&mut obj, control.error_reset as u8);
+            }
+            payload_from_u16(obj.payload)
+        }
     }
-    obj.payload.to_le_bytes()
+}
+
+fn encode_setpoint_frame(speed: i16, torque: f32) -> [u8; 8] {
+    let (positive_torque, negative_torque) = split_command_torque(torque);
+    match config::CONTROLLED_INVERTER {
+        config::InverterPosition::Fr => {
+            let mut obj = bindings::can1_can_SetpointsFR_obj_t { payload: 0 };
+            unsafe {
+                bindings::can1_encode_SetpointsFR_speed_setpoint_fr(&mut obj, speed);
+                bindings::can1_encode_SetpointsFR_positive_torque_lim_fr(&mut obj, positive_torque);
+                bindings::can1_encode_SetpointsFR_negative_torque_lim_fr(&mut obj, negative_torque);
+            }
+            obj.payload.to_le_bytes()
+        }
+        config::InverterPosition::Fl => {
+            let mut obj = bindings::can1_can_SetpointsFL_obj_t { payload: 0 };
+            unsafe {
+                bindings::can1_encode_SetpointsFL_speed_setpoint_fl(&mut obj, speed);
+                bindings::can1_encode_SetpointsFL_positive_torque_lim_fl(&mut obj, positive_torque);
+                bindings::can1_encode_SetpointsFL_negative_torque_lim_fl(&mut obj, negative_torque);
+            }
+            obj.payload.to_le_bytes()
+        }
+        config::InverterPosition::Rl => {
+            let mut obj = bindings::can1_can_SetpointsRL_obj_t { payload: 0 };
+            unsafe {
+                bindings::can1_encode_SetpointsRL_speed_setpoint_rl(&mut obj, speed);
+                bindings::can1_encode_SetpointsRL_positive_torque_lim_rl(&mut obj, positive_torque);
+                bindings::can1_encode_SetpointsRL_negative_torque_lim_rl(&mut obj, negative_torque);
+            }
+            obj.payload.to_le_bytes()
+        }
+        config::InverterPosition::Rr => {
+            let mut obj = bindings::can1_can_SetpointsRR_obj_t { payload: 0 };
+            unsafe {
+                bindings::can1_encode_SetpointsRR_speed_setpoint_rr(&mut obj, speed);
+                bindings::can1_encode_SetpointsRR_positive_torque_lim_rr(&mut obj, positive_torque);
+                bindings::can1_encode_SetpointsRR_negative_torque_lim_rr(&mut obj, negative_torque);
+            }
+            obj.payload.to_le_bytes()
+        }
+    }
 }
 
 fn clamp_command_torque(torque: f32) -> f32 {
     torque.clamp(-MAX_IMPULSE_TORQUE, MAX_IMPULSE_TORQUE)
 }
 
-fn split_command_torque(torque: f32) -> (f64, f64) {
-    let torque = clamp_command_torque(torque) as f64;
+fn split_command_torque(torque: f32) -> (f32, f32) {
+    let torque = clamp_command_torque(torque);
     if torque < 0.0 {
         (0.0, torque)
     } else {
@@ -838,34 +1074,484 @@ fn split_command_torque(torque: f32) -> (f64, f64) {
     }
 }
 
-fn decode_feedback_1(frame: &CanFrame, feedback: &mut RuntimeFeedback) {
-    let payload = payload_from_frame(frame);
-    let mut obj = bindings::can_0x287_InverterFR1_obj_t { payload };
-    unsafe {
-        feedback.actual_velocity =
-            decode_i16(bindings::decode_can_0x287_ActualVelocity, &mut obj);
-        feedback.current = decode_i16(bindings::decode_can_0x287_MagCurr, &mut obj);
-        feedback.voltage = decode_i16(bindings::decode_can_0x287_Voltage, &mut obj);
-        feedback.status = StatusWord {
-            system_ready: decode_bool(bindings::decode_can_0x287_SystemReady, &mut obj),
-            error: decode_bool(bindings::decode_can_0x287_Error, &mut obj),
-            warning: decode_bool(bindings::decode_can_0x287_Warning, &mut obj),
-            hv_on_ack: decode_bool(bindings::decode_can_0x287_HVOnAck, &mut obj),
-            hv_on: decode_bool(bindings::decode_can_0x287_HVOn, &mut obj),
-            inverter_on_ack: decode_bool(bindings::decode_can_0x287_InverterOnAck, &mut obj),
-            inverter_on: decode_bool(bindings::decode_can_0x287_InverterOn, &mut obj),
-            derating: decode_bool(bindings::decode_can_0x287_Derating, &mut obj),
-        };
+fn decode_statusword(frame: &CanFrame, feedback: &mut RuntimeFeedback) {
+    let payload = payload_from_frame(frame) as u16;
+    match config::CONTROLLED_INVERTER {
+        config::InverterPosition::Fr => {
+            let mut obj = bindings::can1_can_StatusWordFR_obj_t { payload };
+            unsafe { feedback.status = decode_statusword_fr(&mut obj); }
+        }
+        config::InverterPosition::Fl => {
+            let mut obj = bindings::can1_can_StatusWordFL_obj_t { payload };
+            unsafe { feedback.status = decode_statusword_fl(&mut obj); }
+        }
+        config::InverterPosition::Rl => {
+            let mut obj = bindings::can1_can_StatusWordRL_obj_t { payload };
+            unsafe { feedback.status = decode_statusword_rl(&mut obj); }
+        }
+        config::InverterPosition::Rr => {
+            let mut obj = bindings::can1_can_StatusWordRR_obj_t { payload };
+            unsafe { feedback.status = decode_statusword_rr(&mut obj); }
+        }
     }
 }
 
-fn decode_feedback_2(frame: &CanFrame, feedback: &mut RuntimeFeedback) {
+fn decode_statusword_errors(frame: &CanFrame, feedback: &mut RuntimeFeedback) {
     let payload = payload_from_frame(frame);
-    let mut obj = bindings::can_0x289_InverterFR2_obj_t { payload };
-    unsafe {
-        feedback.error_info = decode_u16(bindings::decode_can_0x289_ErrorInfo, &mut obj);
+    match config::CONTROLLED_INVERTER {
+        config::InverterPosition::Fr => {
+            let mut obj = bindings::can1_can_ErrorsFR_obj_t { payload };
+            unsafe { decode_statusword_errors_fr(&mut obj, feedback); }
+        }
+        config::InverterPosition::Fl => {
+            let mut obj = bindings::can1_can_ErrorsFL_obj_t { payload };
+            unsafe { decode_statusword_errors_fl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rl => {
+            let mut obj = bindings::can1_can_ErrorsRL_obj_t { payload };
+            unsafe { decode_statusword_errors_rl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rr => {
+            let mut obj = bindings::can1_can_ErrorsRR_obj_t { payload };
+            unsafe { decode_statusword_errors_rr(&mut obj, feedback); }
+        }
     }
 }
+
+fn decode_actual_values(frame: &CanFrame, feedback: &mut RuntimeFeedback) {
+    let payload = payload_from_frame(frame);
+    match config::CONTROLLED_INVERTER {
+        config::InverterPosition::Fr => {
+            let mut obj = bindings::can1_can_ActualValuesFR_obj_t { payload };
+            unsafe { decode_actual_values_fr(&mut obj, feedback); }
+        }
+        config::InverterPosition::Fl => {
+            let mut obj = bindings::can1_can_ActualValuesFL_obj_t { payload };
+            unsafe { decode_actual_values_fl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rl => {
+            let mut obj = bindings::can1_can_ActualValuesRL_obj_t { payload };
+            unsafe { decode_actual_values_rl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rr => {
+            let mut obj = bindings::can1_can_ActualValuesRR_obj_t { payload };
+            unsafe { decode_actual_values_rr(&mut obj, feedback); }
+        }
+    }
+}
+
+fn decode_actual_values_2(frame: &CanFrame, feedback: &mut RuntimeFeedback) {
+    let payload = payload_from_frame(frame);
+    match config::CONTROLLED_INVERTER {
+        config::InverterPosition::Fr => {
+            let mut obj = bindings::can1_can_ActualValues2FR_obj_t { payload };
+            unsafe { decode_actual_values_2_fr(&mut obj, feedback); }
+        }
+        config::InverterPosition::Fl => {
+            let mut obj = bindings::can1_can_ActualValues2FL_obj_t { payload };
+            unsafe { decode_actual_values_2_fl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rl => {
+            let mut obj = bindings::can1_can_ActualValues2RL_obj_t { payload };
+            unsafe { decode_actual_values_2_rl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rr => {
+            let mut obj = bindings::can1_can_ActualValues2RR_obj_t { payload };
+            unsafe { decode_actual_values_2_rr(&mut obj, feedback); }
+        }
+    }
+}
+
+fn decode_mid_freq(frame: &CanFrame, feedback: &mut RuntimeFeedback) {
+    let payload = payload_from_frame(frame);
+    match config::CONTROLLED_INVERTER {
+        config::InverterPosition::Fr => {
+            let mut obj = bindings::can1_can_ActualValues3FR_obj_t { payload };
+            unsafe { decode_actual_values_3_fr(&mut obj, feedback); }
+        }
+        config::InverterPosition::Fl => {
+            let mut obj = bindings::can1_can_ActualValues3FL_obj_t { payload };
+            unsafe { decode_actual_values_3_fl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rl => {
+            let mut obj = bindings::can1_can_ActualValues3RL_obj_t { payload };
+            unsafe { decode_actual_values_3_rl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rr => {
+            let mut obj = bindings::can1_can_ActualValues3RR_obj_t { payload };
+            unsafe { decode_actual_values_3_rr(&mut obj, feedback); }
+        }
+    }
+}
+
+fn decode_low_freq(frame: &CanFrame, feedback: &mut RuntimeFeedback) {
+    let payload = payload_from_frame(frame);
+    match config::CONTROLLED_INVERTER {
+        config::InverterPosition::Fr => {
+            let mut obj = bindings::can1_can_ActualValues4FR_obj_t { payload };
+            unsafe { decode_actual_values_4_fr(&mut obj, feedback); }
+        }
+        config::InverterPosition::Fl => {
+            let mut obj = bindings::can1_can_ActualValues4FL_obj_t { payload };
+            unsafe { decode_actual_values_4_fl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rl => {
+            let mut obj = bindings::can1_can_ActualValues4RL_obj_t { payload };
+            unsafe { decode_actual_values_4_rl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rr => {
+            let mut obj = bindings::can1_can_ActualValues4RR_obj_t { payload };
+            unsafe { decode_actual_values_4_rr(&mut obj, feedback); }
+        }
+    }
+}
+
+fn decode_log(frame: &CanFrame, feedback: &mut RuntimeFeedback) {
+    let payload = payload_from_frame(frame);
+    match config::CONTROLLED_INVERTER {
+        config::InverterPosition::Fr => {
+            let mut obj = bindings::can1_can_ActualValues5FR_obj_t { payload };
+            unsafe { decode_actual_values_5_fr(&mut obj, feedback); }
+        }
+        config::InverterPosition::Fl => {
+            let mut obj = bindings::can1_can_ActualValues5FL_obj_t { payload };
+            unsafe { decode_actual_values_5_fl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rl => {
+            let mut obj = bindings::can1_can_ActualValues5RL_obj_t { payload };
+            unsafe { decode_actual_values_5_rl(&mut obj, feedback); }
+        }
+        config::InverterPosition::Rr => {
+            let mut obj = bindings::can1_can_ActualValues5RR_obj_t { payload };
+            unsafe { decode_actual_values_5_rr(&mut obj, feedback); }
+        }
+    }
+}
+
+macro_rules! statusword_decoder {
+    (
+        $name:ident,
+        $obj_ty:ty,
+        $system_ready:path,
+        $error:path,
+        $warning:path,
+        $quit_dc_on:path,
+        $dc_on:path,
+        $quit_inverter_on:path,
+        $inverter_on:path,
+        $derating:path
+    ) => {
+        unsafe fn $name(obj: &mut $obj_ty) -> StatusWord {
+            unsafe {
+                StatusWord {
+                    system_ready: decode_bool($system_ready, obj),
+                    error: decode_bool($error, obj),
+                    warning: decode_bool($warning, obj),
+                    hv_on_ack: decode_bool($quit_dc_on, obj),
+                    hv_on: decode_bool($dc_on, obj),
+                    inverter_on_ack: decode_bool($quit_inverter_on, obj),
+                    inverter_on: decode_bool($inverter_on, obj),
+                    derating: decode_bool($derating, obj),
+                }
+            }
+        }
+    };
+}
+
+statusword_decoder!(
+    decode_statusword_fr,
+    bindings::can1_can_StatusWordFR_obj_t,
+    bindings::can1_decode_StatusWordFR_system_ready_fr,
+    bindings::can1_decode_StatusWordFR_error_fr,
+    bindings::can1_decode_StatusWordFR_warning_fr,
+    bindings::can1_decode_StatusWordFR_quit_dc_on_fr,
+    bindings::can1_decode_StatusWordFR_dc_on_fr,
+    bindings::can1_decode_StatusWordFR_quit_inverter_on_fr,
+    bindings::can1_decode_StatusWordFR_inverter_on_fr,
+    bindings::can1_decode_StatusWordFR_derating_fr
+);
+statusword_decoder!(
+    decode_statusword_fl,
+    bindings::can1_can_StatusWordFL_obj_t,
+    bindings::can1_decode_StatusWordFL_system_ready_fl,
+    bindings::can1_decode_StatusWordFL_error_fl,
+    bindings::can1_decode_StatusWordFL_warning_fl,
+    bindings::can1_decode_StatusWordFL_quit_dc_on_fl,
+    bindings::can1_decode_StatusWordFL_dc_on_fl,
+    bindings::can1_decode_StatusWordFL_quit_inverter_on_fl,
+    bindings::can1_decode_StatusWordFL_inverter_on_fl,
+    bindings::can1_decode_StatusWordFL_derating_fl
+);
+statusword_decoder!(
+    decode_statusword_rl,
+    bindings::can1_can_StatusWordRL_obj_t,
+    bindings::can1_decode_StatusWordRL_system_ready_rl,
+    bindings::can1_decode_StatusWordRL_error_rl,
+    bindings::can1_decode_StatusWordRL_warning_rl,
+    bindings::can1_decode_StatusWordRL_quit_dc_on_rl,
+    bindings::can1_decode_StatusWordRL_dc_on_rl,
+    bindings::can1_decode_StatusWordRL_quit_inverter_on_rl,
+    bindings::can1_decode_StatusWordRL_inverter_on_rl,
+    bindings::can1_decode_StatusWordRL_derating_rl
+);
+statusword_decoder!(
+    decode_statusword_rr,
+    bindings::can1_can_StatusWordRR_obj_t,
+    bindings::can1_decode_StatusWordRR_system_ready_rr,
+    bindings::can1_decode_StatusWordRR_error_rr,
+    bindings::can1_decode_StatusWordRR_warning_rr,
+    bindings::can1_decode_StatusWordRR_quit_dc_on_rr,
+    bindings::can1_decode_StatusWordRR_dc_on_rr,
+    bindings::can1_decode_StatusWordRR_quit_inverter_on_rr,
+    bindings::can1_decode_StatusWordRR_inverter_on_rr,
+    bindings::can1_decode_StatusWordRR_derating_rr
+);
+
+macro_rules! statusword_errors_decoder {
+    ($name:ident, $obj_ty:ty, $diagnostic:path, $info1:path, $info2:path, $info3:path) => {
+        unsafe fn $name(obj: &mut $obj_ty, feedback: &mut RuntimeFeedback) {
+            unsafe {
+                feedback.error_code = decode_u16($diagnostic, obj);
+                feedback.error_info1 = decode_u16($info1, obj);
+                feedback.error_info2 = decode_u16($info2, obj);
+                feedback.error_info3 = decode_u16($info3, obj);
+            }
+        }
+    };
+}
+
+statusword_errors_decoder!(
+    decode_statusword_errors_fr,
+    bindings::can1_can_ErrorsFR_obj_t,
+    bindings::can1_decode_ErrorsFR_diagnostic_number_fr,
+    bindings::can1_decode_ErrorsFR_error_info_1_fr,
+    bindings::can1_decode_ErrorsFR_error_info_2_fr,
+    bindings::can1_decode_ErrorsFR_error_info_3_fr
+);
+statusword_errors_decoder!(
+    decode_statusword_errors_fl,
+    bindings::can1_can_ErrorsFL_obj_t,
+    bindings::can1_decode_ErrorsFL_diagnostic_number_fl,
+    bindings::can1_decode_ErrorsFL_error_info_1_fl,
+    bindings::can1_decode_ErrorsFL_error_info_2_fl,
+    bindings::can1_decode_ErrorsFL_error_info_3_fl
+);
+statusword_errors_decoder!(
+    decode_statusword_errors_rl,
+    bindings::can1_can_ErrorsRL_obj_t,
+    bindings::can1_decode_ErrorsRL_diagnostic_number_rl,
+    bindings::can1_decode_ErrorsRL_error_info_1_rl,
+    bindings::can1_decode_ErrorsRL_error_info_2_rl,
+    bindings::can1_decode_ErrorsRL_error_info_3_rl
+);
+statusword_errors_decoder!(
+    decode_statusword_errors_rr,
+    bindings::can1_can_ErrorsRR_obj_t,
+    bindings::can1_decode_ErrorsRR_diagnostic_number_rr,
+    bindings::can1_decode_ErrorsRR_error_info_1_rr,
+    bindings::can1_decode_ErrorsRR_error_info_2_rr,
+    bindings::can1_decode_ErrorsRR_error_info_3_rr
+);
+
+macro_rules! actual_values_decoder {
+    ($name:ident, $obj_ty:ty, $speed:path, $torque:path, $iq:path, $id:path) => {
+        unsafe fn $name(obj: &mut $obj_ty, feedback: &mut RuntimeFeedback) {
+            unsafe {
+                feedback.actual_velocity = decode_i16($speed, obj);
+                feedback.actual_torque = decode_f32($torque, obj);
+                feedback.iq = decode_i16($iq, obj);
+                feedback.id = decode_i16($id, obj);
+            }
+        }
+    };
+}
+
+actual_values_decoder!(
+    decode_actual_values_fr,
+    bindings::can1_can_ActualValuesFR_obj_t,
+    bindings::can1_decode_ActualValuesFR_actual_speed_fr,
+    bindings::can1_decode_ActualValuesFR_actual_torque_fr,
+    bindings::can1_decode_ActualValuesFR_iq_torque_fr,
+    bindings::can1_decode_ActualValuesFR_id_magn_fr
+);
+actual_values_decoder!(
+    decode_actual_values_fl,
+    bindings::can1_can_ActualValuesFL_obj_t,
+    bindings::can1_decode_ActualValuesFL_actual_speed_fl,
+    bindings::can1_decode_ActualValuesFL_actual_torque_fl,
+    bindings::can1_decode_ActualValuesFL_iq_torque_fl,
+    bindings::can1_decode_ActualValuesFL_id_magn_fl
+);
+actual_values_decoder!(
+    decode_actual_values_rl,
+    bindings::can1_can_ActualValuesRL_obj_t,
+    bindings::can1_decode_ActualValuesRL_actual_speed_rl,
+    bindings::can1_decode_ActualValuesRL_actual_torque_rl,
+    bindings::can1_decode_ActualValuesRL_iq_torque_rl,
+    bindings::can1_decode_ActualValuesRL_id_magn_rl
+);
+actual_values_decoder!(
+    decode_actual_values_rr,
+    bindings::can1_can_ActualValuesRR_obj_t,
+    bindings::can1_decode_ActualValuesRR_actual_speed_rr,
+    bindings::can1_decode_ActualValuesRR_actual_torque_rr,
+    bindings::can1_decode_ActualValuesRR_iq_torque_rr,
+    bindings::can1_decode_ActualValuesRR_id_magn_rr
+);
+
+macro_rules! actual_values_2_decoder {
+    ($name:ident, $obj_ty:ty, $isq:path, $isd:path) => {
+        unsafe fn $name(obj: &mut $obj_ty, feedback: &mut RuntimeFeedback) {
+            unsafe {
+                feedback.isq = decode_i32($isq, obj);
+                feedback.isd = decode_i32($isd, obj);
+            }
+        }
+    };
+}
+
+actual_values_2_decoder!(
+    decode_actual_values_2_fr,
+    bindings::can1_can_ActualValues2FR_obj_t,
+    bindings::can1_decode_ActualValues2FR_isq_fr,
+    bindings::can1_decode_ActualValues2FR_isd_fr
+);
+actual_values_2_decoder!(
+    decode_actual_values_2_fl,
+    bindings::can1_can_ActualValues2FL_obj_t,
+    bindings::can1_decode_ActualValues2FL_isq_fl,
+    bindings::can1_decode_ActualValues2FL_isd_fl
+);
+actual_values_2_decoder!(
+    decode_actual_values_2_rl,
+    bindings::can1_can_ActualValues2RL_obj_t,
+    bindings::can1_decode_ActualValues2RL_isq_rl,
+    bindings::can1_decode_ActualValues2RL_isd_rl
+);
+actual_values_2_decoder!(
+    decode_actual_values_2_rr,
+    bindings::can1_can_ActualValues2RR_obj_t,
+    bindings::can1_decode_ActualValues2RR_isq_rr,
+    bindings::can1_decode_ActualValues2RR_isd_rr
+);
+
+macro_rules! actual_values_3_decoder {
+    ($name:ident, $obj_ty:ty, $power:path, $kt:path) => {
+        unsafe fn $name(obj: &mut $obj_ty, feedback: &mut RuntimeFeedback) {
+            unsafe {
+                feedback.actual_power = decode_i32($power, obj);
+                feedback.kt = decode_f32($kt, obj);
+            }
+        }
+    };
+}
+
+actual_values_3_decoder!(
+    decode_actual_values_3_fr,
+    bindings::can1_can_ActualValues3FR_obj_t,
+    bindings::can1_decode_ActualValues3FR_actual_power_fr,
+    bindings::can1_decode_ActualValues3FR_kt_fr
+);
+actual_values_3_decoder!(
+    decode_actual_values_3_fl,
+    bindings::can1_can_ActualValues3FL_obj_t,
+    bindings::can1_decode_ActualValues3FL_actual_power_fl,
+    bindings::can1_decode_ActualValues3FL_kt_fl
+);
+actual_values_3_decoder!(
+    decode_actual_values_3_rl,
+    bindings::can1_can_ActualValues3RL_obj_t,
+    bindings::can1_decode_ActualValues3RL_actual_power_rl,
+    bindings::can1_decode_ActualValues3RL_kt_rl
+);
+actual_values_3_decoder!(
+    decode_actual_values_3_rr,
+    bindings::can1_can_ActualValues3RR_obj_t,
+    bindings::can1_decode_ActualValues3RR_actual_power_rr,
+    bindings::can1_decode_ActualValues3RR_kt_rr
+);
+
+macro_rules! actual_values_4_decoder {
+    ($name:ident, $obj_ty:ty, $motor_temp:path, $inverter_temp:path, $igbt_temp:path, $voltage:path) => {
+        unsafe fn $name(obj: &mut $obj_ty, feedback: &mut RuntimeFeedback) {
+            unsafe {
+                feedback.motor_temp = decode_f32($motor_temp, obj);
+                feedback.inverter_temp = decode_f32($inverter_temp, obj);
+                feedback.igbt_temp = decode_f32($igbt_temp, obj);
+                feedback.voltage = decode_u16($voltage, obj);
+            }
+        }
+    };
+}
+
+actual_values_4_decoder!(
+    decode_actual_values_4_fr,
+    bindings::can1_can_ActualValues4FR_obj_t,
+    bindings::can1_decode_ActualValues4FR_motor_temp_fr,
+    bindings::can1_decode_ActualValues4FR_inverter_temp_fr,
+    bindings::can1_decode_ActualValues4FR_igbt_temp_fr,
+    bindings::can1_decode_ActualValues4FR_dc_voltage_fr
+);
+actual_values_4_decoder!(
+    decode_actual_values_4_fl,
+    bindings::can1_can_ActualValues4FL_obj_t,
+    bindings::can1_decode_ActualValues4FL_motor_temp_fl,
+    bindings::can1_decode_ActualValues4FL_inverter_temp_fl,
+    bindings::can1_decode_ActualValues4FL_igbt_temp_fl,
+    bindings::can1_decode_ActualValues4FL_dc_voltage_fl
+);
+actual_values_4_decoder!(
+    decode_actual_values_4_rl,
+    bindings::can1_can_ActualValues4RL_obj_t,
+    bindings::can1_decode_ActualValues4RL_motor_temp_rl,
+    bindings::can1_decode_ActualValues4RL_inverter_temp_rl,
+    bindings::can1_decode_ActualValues4RL_igbt_temp_rl,
+    bindings::can1_decode_ActualValues4RL_dc_voltage_rl
+);
+actual_values_4_decoder!(
+    decode_actual_values_4_rr,
+    bindings::can1_can_ActualValues4RR_obj_t,
+    bindings::can1_decode_ActualValues4RR_motor_temp_rr,
+    bindings::can1_decode_ActualValues4RR_inverter_temp_rr,
+    bindings::can1_decode_ActualValues4RR_igbt_temp_rr,
+    bindings::can1_decode_ActualValues4RR_dc_voltage_rr
+);
+
+macro_rules! actual_values_5_decoder {
+    ($name:ident, $obj_ty:ty, $converter_peak_current:path, $nominal_torque:path) => {
+        unsafe fn $name(obj: &mut $obj_ty, feedback: &mut RuntimeFeedback) {
+            unsafe {
+                feedback.conv_peak_current = decode_f32($converter_peak_current, obj);
+                feedback.nominal_torque = decode_f32($nominal_torque, obj);
+            }
+        }
+    };
+}
+
+actual_values_5_decoder!(
+    decode_actual_values_5_fr,
+    bindings::can1_can_ActualValues5FR_obj_t,
+    bindings::can1_decode_ActualValues5FR_converter_peak_current_fr,
+    bindings::can1_decode_ActualValues5FR_nominal_torque_fr
+);
+actual_values_5_decoder!(
+    decode_actual_values_5_fl,
+    bindings::can1_can_ActualValues5FL_obj_t,
+    bindings::can1_decode_ActualValues5FL_converter_peak_current_fl,
+    bindings::can1_decode_ActualValues5FL_nominal_torque_fl
+);
+actual_values_5_decoder!(
+    decode_actual_values_5_rl,
+    bindings::can1_can_ActualValues5RL_obj_t,
+    bindings::can1_decode_ActualValues5RL_converter_peak_current_rl,
+    bindings::can1_decode_ActualValues5RL_nominal_torque_rl
+);
+actual_values_5_decoder!(
+    decode_actual_values_5_rr,
+    bindings::can1_can_ActualValues5RR_obj_t,
+    bindings::can1_decode_ActualValues5RR_converter_peak_current_rr,
+    bindings::can1_decode_ActualValues5RR_nominal_torque_rr
+);
 
 unsafe fn decode_i16<T>(decoder: unsafe extern "C" fn(*mut T, *mut i16), obj: &mut T) -> i16 {
     let mut value = 0_i16;
@@ -889,6 +1575,28 @@ unsafe fn decode_u16<T>(decoder: unsafe extern "C" fn(*mut T, *mut u16), obj: &m
         decoder(obj, &mut value);
     }
     value
+}
+
+unsafe fn decode_i32<T>(decoder: unsafe extern "C" fn(*mut T, *mut i32), obj: &mut T) -> i32 {
+    let mut value = 0_i32;
+    unsafe {
+        decoder(obj, &mut value);
+    }
+    value
+}
+
+unsafe fn decode_f32<T>(decoder: unsafe extern "C" fn(*mut T, *mut f32), obj: &mut T) -> f32 {
+    let mut value = 0_f32;
+    unsafe {
+        decoder(obj, &mut value);
+    }
+    value
+}
+
+fn payload_from_u16(payload: u16) -> [u8; 8] {
+    let mut bytes = [0_u8; 8];
+    bytes[..2].copy_from_slice(&payload.to_le_bytes());
+    bytes
 }
 
 fn payload_from_frame(frame: &CanFrame) -> u64 {

@@ -4,10 +4,33 @@ use iced::{mouse, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Si
 #[derive(Debug, Clone, Copy)]
 pub struct ChartSample {
     pub seconds: f32,
-    pub velocity: f32,
-    pub voltage: f32,
-    pub current: f32,
+    pub values: [f32; SERIES_COUNT],
 }
+
+pub const SERIES_COUNT: usize = 20;
+
+const SERIES: [(&str, [u8; 3]); SERIES_COUNT] = [
+    ("Actual Velocity", [0x2E, 0xCC, 0x71]),
+    ("Actual Torque", [0xF3, 0x9C, 0x12]),
+    ("Id", [0x4D, 0xB6, 0xFF]),
+    ("Iq", [0xE5, 0x5B, 0x5B]),
+    ("Isd", [0xB8, 0x8C, 0xFF]),
+    ("Isq", [0x5C, 0xD6, 0xC0]),
+    ("Actual Power", [0xFF, 0xD1, 0x66]),
+    ("Kt", [0x8E, 0xD1, 0x6A]),
+    ("Motor Temp", [0xFF, 0x7A, 0x45]),
+    ("Inverter Temp", [0xD7, 0x5F, 0xA3]),
+    ("IGBT Temp", [0x6A, 0x9D, 0xFF]),
+    ("Voltage", [0xF4, 0xD3, 0x5E]),
+    ("Conv Peak Current", [0xA7, 0xE0, 0xE0]),
+    ("Nominal Torque", [0xC6, 0xD9, 0x5C]),
+    ("Error", [0xFF, 0x5C, 0x7A]),
+    ("Info 1", [0xAA, 0xB2, 0xBD]),
+    ("Info 2", [0xC0, 0xA0, 0x7A]),
+    ("Info 3", [0x8A, 0xC7, 0x88]),
+    ("Target Speed", [0x7D, 0xB8, 0xFF]),
+    ("Command Torque", [0xFF, 0x99, 0xCC]),
+];
 
 #[derive(Debug, Clone, Copy)]
 pub struct ChartViewport {
@@ -54,7 +77,7 @@ impl<'a> TelemetryChart<'a> {
     pub fn view(self) -> Element<'a, Message> {
         iced::widget::canvas(self)
             .width(Length::Fill)
-            .height(Length::Fixed(820.0))
+            .height(Length::Fixed(1300.0))
             .into()
     }
 }
@@ -153,17 +176,12 @@ fn draw_chart(frame: &mut Frame, size: Size, samples: &[ChartSample], viewport: 
 
     let margin = 16.0;
     let header = 24.0;
-    let plot_height = (size.height - header - margin * 2.0) / 3.0;
+    let plot_height = (size.height - header - margin * 2.0) / SERIES_COUNT as f32;
     let plot_width = size.width - margin * 2.0;
 
     let latest = samples.last().map(|sample| sample.seconds).unwrap_or(0.0);
     let end = (latest - viewport.offset_seconds).max(0.0);
     let start = (end - viewport.window_seconds).max(0.0);
-    let plots = [
-        ("Actual Velocity", Color::from_rgb8(0x2E, 0xCC, 0x71)),
-        ("Voltage", Color::from_rgb8(0xF3, 0x9C, 0x12)),
-        ("Current", Color::from_rgb8(0x4D, 0xB6, 0xFF)),
-    ];
 
     frame.fill_text(Text {
         content: "Live Telemetry".to_string(),
@@ -173,7 +191,7 @@ fn draw_chart(frame: &mut Frame, size: Size, samples: &[ChartSample], viewport: 
         ..Text::default()
     });
 
-    for (index, (label, color)) in plots.iter().enumerate() {
+    for (index, (label, color)) in SERIES.iter().enumerate() {
         let top = header + margin + index as f32 * plot_height;
         let plot_rect = Rectangle {
             x: margin,
@@ -181,7 +199,17 @@ fn draw_chart(frame: &mut Frame, size: Size, samples: &[ChartSample], viewport: 
             width: plot_width,
             height: plot_height - 12.0,
         };
-        draw_plot(frame, plot_rect, samples, start, end, label, *color, index);
+        let [r, g, b] = *color;
+        draw_plot(
+            frame,
+            plot_rect,
+            samples,
+            start,
+            end,
+            label,
+            Color::from_rgb8(r, g, b),
+            index,
+        );
     }
 }
 
@@ -232,11 +260,7 @@ fn draw_plot(
         return;
     }
 
-    let values = visible.iter().map(|sample| match channel {
-        0 => sample.velocity,
-        1 => sample.voltage,
-        _ => sample.current,
-    });
+    let values = visible.iter().map(|sample| sample.values[channel]);
     let (real_min, real_max) = values.fold((f32::MAX, f32::MIN), |(min, max), value| {
         (min.min(value), max.max(value))
     });
@@ -262,11 +286,7 @@ fn draw_plot(
 
     let path = Path::new(|builder| {
         for (index, sample) in visible.iter().enumerate() {
-            let value = match channel {
-                0 => sample.velocity,
-                1 => sample.voltage,
-                _ => sample.current,
-            };
+            let value = sample.values[channel];
             let x = rect.x + ((sample.seconds - start) / (end - start).max(0.1)) * rect.width;
             let y = rect.y + rect.height - ((value - min) / (max - min).max(0.1)) * rect.height;
             let point = Point::new(x, y);

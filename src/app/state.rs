@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use iced::widget::canvas::Cache;
 
-use crate::can::{FeedbackSnapshot, WorkerCommand, WorkerUpdate};
+use crate::can::{ControlBit, FeedbackSnapshot, WorkerCommand, WorkerUpdate};
 use crate::chart::{ChartSample, ChartViewport};
 use crate::config;
 
@@ -12,6 +12,7 @@ const HIGH_TORQUE_ZERO_PAUSE_THRESHOLD: f32 = 15.0;
 
 pub struct App {
     pub can_interface: String,
+    pub test_mode: bool,
     pub command_tx: Sender<WorkerCommand>,
     pub update_rx: Receiver<WorkerUpdate>,
     pub snapshot: FeedbackSnapshot,
@@ -43,6 +44,7 @@ pub enum Message {
     KeyReleased(KeyShortcut),
     HvToggled(bool),
     RfToggled(bool),
+    ControlBitToggled(ControlBit, bool),
     ResetErrors,
     StopAll,
     TorqueChanged(f32),
@@ -68,13 +70,15 @@ pub enum KeyShortcut {
 }
 
 impl App {
-    pub fn new(can_interface: String) -> Self {
+    pub fn new(can_interface: String, test_mode: bool) -> Self {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let (update_tx, update_rx) = crossbeam_channel::unbounded();
-        let _worker = crate::can::spawn_worker(can_interface.clone(), command_rx, update_tx);
+        let _worker =
+            crate::can::spawn_worker(can_interface.clone(), test_mode, command_rx, update_tx);
 
         Self {
             can_interface,
+            test_mode,
             command_tx,
             update_rx,
             snapshot: FeedbackSnapshot::default(),
@@ -118,9 +122,28 @@ impl App {
                     self.error_text = None;
                     self.samples.push(ChartSample {
                         seconds: self.started_at.elapsed().as_secs_f32(),
-                        velocity: snapshot.actual_velocity as f32,
-                        voltage: snapshot.voltage as f32,
-                        current: snapshot.current as f32,
+                        values: [
+                            snapshot.actual_velocity as f32,
+                            snapshot.actual_torque as f32,
+                            snapshot.id as f32,
+                            snapshot.iq as f32,
+                            snapshot.isd as f32,
+                            snapshot.isq as f32,
+                            snapshot.actual_power as f32,
+                            snapshot.kt as f32,
+                            snapshot.motor_temp as f32,
+                            snapshot.inverter_temp as f32,
+                            snapshot.igbt_temp as f32,
+                            snapshot.voltage as f32,
+                            snapshot.conv_peak_current as f32,
+                            snapshot.nominal_torque as f32,
+                            snapshot.error_code as f32,
+                            snapshot.error_info1 as f32,
+                            snapshot.error_info2 as f32,
+                            snapshot.error_info3 as f32,
+                            snapshot.target_speed as f32,
+                            snapshot.positive_torque,
+                        ],
                     });
                     if self.samples.len() > 5_000 {
                         self.samples.drain(0..self.samples.len() - 5_000);
@@ -156,7 +179,7 @@ impl App {
     }
 
     pub fn set_hv_requested(&mut self, enabled: bool) {
-        if enabled && !self.snapshot.status.system_ready {
+        if enabled && !self.test_mode && !self.snapshot.status.system_ready {
             self.hv_enabled = false;
             self.rf_enabled = false;
             self.error_text = Some("cannot enable HV before system ready".to_string());

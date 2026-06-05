@@ -16,11 +16,14 @@ use socketcan::{CanFrame, CanSocket, EmbeddedFrame, Frame, Socket};
 
 const UI_PERIOD: Duration = Duration::from_millis(50);
 const TX_PERIOD: Duration = Duration::from_millis(20);
-const RECONNECT_INTERVAL: Duration =
-    Duration::from_millis(config::CAN_RECONNECT_INTERVAL_MS);
+const RECONNECT_INTERVAL: Duration = Duration::from_millis(config::CAN_RECONNECT_INTERVAL_MS);
 
 #[derive(Parser, Debug, Clone)]
-#[command(author, version, about = "GUI simulator for inverter FR1/FR2 CAN frames")]
+#[command(
+    author,
+    version,
+    about = "GUI simulator for experimental inverter CAN frames"
+)]
 struct Cli {
     #[arg(short, long)]
     can: Option<String>,
@@ -36,7 +39,13 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "can0".to_string());
 
     application(
-        |app: &App| format!("Inverter Simulator FR [{}]", app.can_interface),
+        |app: &App| {
+            format!(
+                "Inverter Simulator {} [{}]",
+                config::CONTROLLED_INVERTER.label(),
+                app.can_interface
+            )
+        },
         update,
         view,
     )
@@ -51,7 +60,13 @@ fn main() -> Result<()> {
 struct SimState {
     send_enabled: bool,
     actual_velocity: i16,
-    mag_current: i16,
+    actual_torque: f32,
+    id: i16,
+    iq: i16,
+    isd: i32,
+    isq: i32,
+    actual_power: i32,
+    kt: f32,
     voltage: i16,
     system_ready: bool,
     error: bool,
@@ -61,10 +76,15 @@ struct SimState {
     inverter_on_ack: bool,
     inverter_on: bool,
     derating: bool,
-    temp_motor: f64,
-    temp_inv: f64,
-    temp_igbt: f64,
-    error_info: u16,
+    temp_motor: f32,
+    temp_inv: f32,
+    temp_igbt: f32,
+    conv_peak_current: f32,
+    nominal_torque: f32,
+    error_code: u16,
+    error_info1: u16,
+    error_info2: u16,
+    error_info3: u16,
 }
 
 impl Default for SimState {
@@ -72,7 +92,13 @@ impl Default for SimState {
         Self {
             send_enabled: true,
             actual_velocity: 0,
-            mag_current: 0,
+            actual_torque: 0.0,
+            id: 0,
+            iq: 0,
+            isd: 0,
+            isq: 0,
+            actual_power: 0,
+            kt: 0.0,
             voltage: 0,
             system_ready: false,
             error: false,
@@ -85,7 +111,12 @@ impl Default for SimState {
             temp_motor: 25.0,
             temp_inv: 25.0,
             temp_igbt: 25.0,
-            error_info: 0,
+            conv_peak_current: 0.0,
+            nominal_torque: 0.0,
+            error_code: 0,
+            error_info1: 0,
+            error_info2: 0,
+            error_info3: 0,
         }
     }
 }
@@ -97,8 +128,8 @@ struct CommandSnapshot {
     enable: bool,
     error_reset: bool,
     target_velocity: i16,
-    positive_torque: f64,
-    negative_torque: f64,
+    positive_torque: f32,
+    negative_torque: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -122,12 +153,23 @@ struct App {
     status_text: String,
     error_text: Option<String>,
     actual_velocity_input: String,
-    mag_current_input: String,
+    actual_torque_input: String,
+    id_input: String,
+    iq_input: String,
+    isd_input: String,
+    isq_input: String,
+    actual_power_input: String,
+    kt_input: String,
     voltage_input: String,
     temp_motor_input: String,
     temp_inv_input: String,
     temp_igbt_input: String,
-    error_info_input: String,
+    conv_peak_current_input: String,
+    nominal_torque_input: String,
+    error_code_input: String,
+    error_info1_input: String,
+    error_info2_input: String,
+    error_info3_input: String,
 }
 
 #[derive(Debug, Clone)]
@@ -135,7 +177,13 @@ enum Message {
     Tick,
     SendEnabled(bool),
     ActualVelocityChanged(String),
-    MagCurrentChanged(String),
+    ActualTorqueChanged(String),
+    IdChanged(String),
+    IqChanged(String),
+    IsdChanged(String),
+    IsqChanged(String),
+    ActualPowerChanged(String),
+    KtChanged(String),
     VoltageChanged(String),
     SystemReadyChanged(bool),
     ErrorChanged(bool),
@@ -148,7 +196,12 @@ enum Message {
     TempMotorChanged(String),
     TempInvChanged(String),
     TempIgbtChanged(String),
-    ErrorInfoChanged(String),
+    ConvPeakCurrentChanged(String),
+    NominalTorqueChanged(String),
+    ErrorCodeChanged(String),
+    ErrorInfo1Changed(String),
+    ErrorInfo2Changed(String),
+    ErrorInfo3Changed(String),
     PresetOff,
     PresetHv,
     PresetRf,
@@ -172,17 +225,30 @@ impl App {
             status_text: "starting".to_string(),
             error_text: None,
             actual_velocity_input: sim.actual_velocity.to_string(),
-            mag_current_input: sim.mag_current.to_string(),
+            actual_torque_input: sim.actual_torque.to_string(),
+            id_input: sim.id.to_string(),
+            iq_input: sim.iq.to_string(),
+            isd_input: sim.isd.to_string(),
+            isq_input: sim.isq.to_string(),
+            actual_power_input: sim.actual_power.to_string(),
+            kt_input: sim.kt.to_string(),
             voltage_input: sim.voltage.to_string(),
-            temp_motor_input: format!("{:.1}", sim.temp_motor),
-            temp_inv_input: format!("{:.1}", sim.temp_inv),
-            temp_igbt_input: format!("{:.1}", sim.temp_igbt),
-            error_info_input: sim.error_info.to_string(),
+            temp_motor_input: sim.temp_motor.to_string(),
+            temp_inv_input: sim.temp_inv.to_string(),
+            temp_igbt_input: sim.temp_igbt.to_string(),
+            conv_peak_current_input: sim.conv_peak_current.to_string(),
+            nominal_torque_input: sim.nominal_torque.to_string(),
+            error_code_input: sim.error_code.to_string(),
+            error_info1_input: sim.error_info1.to_string(),
+            error_info2_input: sim.error_info2.to_string(),
+            error_info3_input: sim.error_info3.to_string(),
         }
     }
 
     fn sync_worker(&mut self) {
-        let _ = self.worker_tx.send(WorkerCommand::SetState(self.sim.clone()));
+        let _ = self
+            .worker_tx
+            .send(WorkerCommand::SetState(self.sim.clone()));
     }
 
     fn drain_updates(&mut self) {
@@ -213,10 +279,52 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.sync_worker();
             }
         }
-        Message::MagCurrentChanged(value) => {
-            app.mag_current_input = value.clone();
+        Message::ActualTorqueChanged(value) => {
+            app.actual_torque_input = value.clone();
             if let Ok(parsed) = value.parse() {
-                app.sim.mag_current = parsed;
+                app.sim.actual_torque = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::IdChanged(value) => {
+            app.id_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.id = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::IqChanged(value) => {
+            app.iq_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.iq = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::IsdChanged(value) => {
+            app.isd_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.isd = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::IsqChanged(value) => {
+            app.isq_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.isq = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::ActualPowerChanged(value) => {
+            app.actual_power_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.actual_power = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::KtChanged(value) => {
+            app.kt_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.kt = parsed;
                 app.sync_worker();
             }
         }
@@ -280,10 +388,45 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.sync_worker();
             }
         }
-        Message::ErrorInfoChanged(value) => {
-            app.error_info_input = value.clone();
+        Message::ConvPeakCurrentChanged(value) => {
+            app.conv_peak_current_input = value.clone();
             if let Ok(parsed) = value.parse() {
-                app.sim.error_info = parsed;
+                app.sim.conv_peak_current = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::NominalTorqueChanged(value) => {
+            app.nominal_torque_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.nominal_torque = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::ErrorCodeChanged(value) => {
+            app.error_code_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.error_code = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::ErrorInfo1Changed(value) => {
+            app.error_info1_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.error_info1 = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::ErrorInfo2Changed(value) => {
+            app.error_info2_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.error_info2 = parsed;
+                app.sync_worker();
+            }
+        }
+        Message::ErrorInfo3Changed(value) => {
+            app.error_info3_input = value.clone();
+            if let Ok(parsed) = value.parse() {
+                app.sim.error_info3 = parsed;
                 app.sync_worker();
             }
         }
@@ -304,7 +447,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.sim.inverter_on_ack = false;
             app.sim.inverter_on = false;
             app.sim.derating = false;
-            app.sim.error_info = 0;
+            app.sim.error_code = 0;
+            app.sim.error_info1 = 0;
+            app.sim.error_info2 = 0;
+            app.sim.error_info3 = 0;
             refresh_inputs(app);
             app.sync_worker();
         }
@@ -319,7 +465,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.sim.inverter_on_ack = true;
             app.sim.inverter_on = true;
             app.sim.derating = false;
-            app.sim.error_info = 0;
+            app.sim.error_code = 0;
+            app.sim.error_info1 = 0;
+            app.sim.error_info2 = 0;
+            app.sim.error_info3 = 0;
             refresh_inputs(app);
             app.sync_worker();
         }
@@ -335,7 +484,7 @@ fn subscription(_app: &App) -> Subscription<Message> {
 fn view(app: &App) -> Element<'_, Message> {
     let controls = column![
         row![
-            checkbox("Send FR1/FR2 frames", app.sim.send_enabled).on_toggle(Message::SendEnabled),
+            checkbox("Send feedback frames", app.sim.send_enabled).on_toggle(Message::SendEnabled),
             button("Preset Off").on_press(Message::PresetOff),
             button("Preset HV").on_press(Message::PresetHv),
             button("Preset RF").on_press(Message::PresetRf),
@@ -345,48 +494,111 @@ fn view(app: &App) -> Element<'_, Message> {
     ]
     .spacing(12);
 
-    let fr1_numeric = column![
-        text("Inverter FR1").size(20),
-        labeled_input("Actual Velocity", &app.actual_velocity_input, Message::ActualVelocityChanged),
-        labeled_input("Mag Current", &app.mag_current_input, Message::MagCurrentChanged),
-        labeled_input("Voltage", &app.voltage_input, Message::VoltageChanged),
+    let actual_values = column![
+        text("Actual Values").size(20),
+        labeled_input(
+            "Actual Velocity",
+            &app.actual_velocity_input,
+            Message::ActualVelocityChanged
+        ),
+        labeled_input(
+            "Actual Torque",
+            &app.actual_torque_input,
+            Message::ActualTorqueChanged
+        ),
+        labeled_input("Id", &app.id_input, Message::IdChanged),
+        labeled_input("Iq", &app.iq_input, Message::IqChanged),
     ]
     .spacing(10)
     .width(Length::Fill);
 
-    let fr1_flags = column![
-        text("FR1 Flags").size(20),
+    let actual_values_2 = column![
+        text("Actual Values 2 / Mid").size(20),
+        labeled_input("Isd", &app.isd_input, Message::IsdChanged),
+        labeled_input("Isq", &app.isq_input, Message::IsqChanged),
+        labeled_input(
+            "Actual Power",
+            &app.actual_power_input,
+            Message::ActualPowerChanged
+        ),
+        labeled_input("Kt", &app.kt_input, Message::KtChanged),
+    ]
+    .spacing(10)
+    .width(Length::Fill);
+
+    let status_flags = column![
+        text("Status Word").size(20),
         checkbox("System Ready", app.sim.system_ready).on_toggle(Message::SystemReadyChanged),
         checkbox("Error", app.sim.error).on_toggle(Message::ErrorChanged),
         checkbox("Warning", app.sim.warning).on_toggle(Message::WarningChanged),
         checkbox("HV On Ack", app.sim.hv_on_ack).on_toggle(Message::HvOnAckChanged),
         checkbox("HV On", app.sim.hv_on).on_toggle(Message::HvOnChanged),
-        checkbox("Inverter On Ack", app.sim.inverter_on_ack).on_toggle(Message::InverterOnAckChanged),
+        checkbox("Inverter On Ack", app.sim.inverter_on_ack)
+            .on_toggle(Message::InverterOnAckChanged),
         checkbox("Inverter On", app.sim.inverter_on).on_toggle(Message::InverterOnChanged),
         checkbox("Derating", app.sim.derating).on_toggle(Message::DeratingChanged),
     ]
     .spacing(8)
     .width(Length::Fill);
 
-    let fr2 = column![
-        text("Inverter FR2").size(20),
-        labeled_input("Temp Motor", &app.temp_motor_input, Message::TempMotorChanged),
+    let low_log = column![
+        text("Low Freq / Log").size(20),
+        labeled_input(
+            "Temp Motor",
+            &app.temp_motor_input,
+            Message::TempMotorChanged
+        ),
         labeled_input("Temp Inv", &app.temp_inv_input, Message::TempInvChanged),
         labeled_input("Temp IGBT", &app.temp_igbt_input, Message::TempIgbtChanged),
-        labeled_input("Error Info", &app.error_info_input, Message::ErrorInfoChanged),
+        labeled_input("Voltage", &app.voltage_input, Message::VoltageChanged),
+        labeled_input(
+            "Conv Peak Current",
+            &app.conv_peak_current_input,
+            Message::ConvPeakCurrentChanged
+        ),
+        labeled_input(
+            "Nominal Torque",
+            &app.nominal_torque_input,
+            Message::NominalTorqueChanged
+        ),
+    ]
+    .spacing(10)
+    .width(Length::Fill);
+
+    let errors = column![
+        text("Errors").size(20),
+        labeled_input("Error", &app.error_code_input, Message::ErrorCodeChanged),
+        labeled_input("Info 1", &app.error_info1_input, Message::ErrorInfo1Changed),
+        labeled_input("Info 2", &app.error_info2_input, Message::ErrorInfo2Changed),
+        labeled_input("Info 3", &app.error_info3_input, Message::ErrorInfo3Changed),
     ]
     .spacing(10)
     .width(Length::Fill);
 
     let command_panel = column![
-        text("Last Received Command 0x188").size(20),
+        text("Last Received Command").size(20),
         text(format!("DC On: {}", yes_no(app.last_command.dc_on))),
-        text(format!("Inverter On: {}", yes_no(app.last_command.inverter_on))),
+        text(format!(
+            "Inverter On: {}",
+            yes_no(app.last_command.inverter_on)
+        )),
         text(format!("Enable: {}", yes_no(app.last_command.enable))),
-        text(format!("Error Reset: {}", yes_no(app.last_command.error_reset))),
-        text(format!("Target Velocity: {}", app.last_command.target_velocity)),
-        text(format!("Positive Torque: {:.2}", app.last_command.positive_torque)),
-        text(format!("Negative Torque: {:.2}", app.last_command.negative_torque)),
+        text(format!(
+            "Error Reset: {}",
+            yes_no(app.last_command.error_reset)
+        )),
+        text(format!(
+            "Target Velocity: {}",
+            app.last_command.target_velocity
+        )),
+        text(format!(
+            "Positive Torque: {}",
+            app.last_command.positive_torque
+        )),
+        text(format!(
+            "Negative Torque: {}",
+            app.last_command.negative_torque
+        )),
     ]
     .spacing(8)
     .width(Length::Fill);
@@ -398,10 +610,21 @@ fn view(app: &App) -> Element<'_, Message> {
 
     let content = column![
         controls,
-        row![container(fr1_numeric).padding(12), container(fr1_flags).padding(12)]
-            .spacing(12),
-        row![container(fr2).padding(12), container(command_panel).padding(12)]
-            .spacing(12),
+        row![
+            container(actual_values).padding(12),
+            container(actual_values_2).padding(12)
+        ]
+        .spacing(12),
+        row![
+            container(status_flags).padding(12),
+            container(low_log).padding(12)
+        ]
+        .spacing(12),
+        row![
+            container(errors).padding(12),
+            container(command_panel).padding(12)
+        ]
+        .spacing(12),
         error,
     ]
     .spacing(16)
@@ -426,17 +649,32 @@ fn labeled_input<'a>(
 }
 
 fn yes_no(value: bool) -> &'static str {
-    if value { "on" } else { "off" }
+    if value {
+        "on"
+    } else {
+        "off"
+    }
 }
 
 fn refresh_inputs(app: &mut App) {
     app.actual_velocity_input = app.sim.actual_velocity.to_string();
-    app.mag_current_input = app.sim.mag_current.to_string();
+    app.actual_torque_input = app.sim.actual_torque.to_string();
+    app.id_input = app.sim.id.to_string();
+    app.iq_input = app.sim.iq.to_string();
+    app.isd_input = app.sim.isd.to_string();
+    app.isq_input = app.sim.isq.to_string();
+    app.actual_power_input = app.sim.actual_power.to_string();
+    app.kt_input = app.sim.kt.to_string();
     app.voltage_input = app.sim.voltage.to_string();
-    app.temp_motor_input = format!("{:.1}", app.sim.temp_motor);
-    app.temp_inv_input = format!("{:.1}", app.sim.temp_inv);
-    app.temp_igbt_input = format!("{:.1}", app.sim.temp_igbt);
-    app.error_info_input = app.sim.error_info.to_string();
+    app.temp_motor_input = app.sim.temp_motor.to_string();
+    app.temp_inv_input = app.sim.temp_inv.to_string();
+    app.temp_igbt_input = app.sim.temp_igbt.to_string();
+    app.conv_peak_current_input = app.sim.conv_peak_current.to_string();
+    app.nominal_torque_input = app.sim.nominal_torque.to_string();
+    app.error_code_input = app.sim.error_code.to_string();
+    app.error_info1_input = app.sim.error_info1.to_string();
+    app.error_info2_input = app.sim.error_info2.to_string();
+    app.error_info3_input = app.sim.error_info3.to_string();
 }
 
 fn run_worker(
@@ -488,8 +726,7 @@ fn run_worker(
             }
 
             if !socket_failed {
-                if let Err(error) =
-                    read_command_frames(active_socket, &mut last_command, &updates)
+                if let Err(error) = read_command_frames(active_socket, &mut last_command, &updates)
                 {
                     report_error_once(
                         &updates,
@@ -520,30 +757,154 @@ fn open_socket(can_interface: &str) -> Result<CanSocket> {
 }
 
 fn send_feedback_frames(socket: &CanSocket, state: &SimState) -> Result<()> {
-    let mut fr1 = bindings::can_0x287_InverterFR1_obj_t { payload: 0 };
-    let mut fr2 = bindings::can_0x289_InverterFR2_obj_t { payload: 0 };
+    let mut status = bindings::can1_can_StatusWordFL_obj_t { payload: 0 };
+    let mut status_errors = bindings::can1_can_ErrorsFL_obj_t { payload: 0 };
+    let mut actual = bindings::can1_can_ActualValuesFL_obj_t { payload: 0 };
+    let mut actual2 = bindings::can1_can_ActualValues2FL_obj_t { payload: 0 };
+    let mut mid = bindings::can1_can_ActualValues3FL_obj_t { payload: 0 };
+    let mut low = bindings::can1_can_ActualValues4FL_obj_t { payload: 0 };
+    let mut log = bindings::can1_can_ActualValues5FL_obj_t { payload: 0 };
 
     unsafe {
-        bindings::encode_can_0x287_ActualVelocity(&mut fr1, state.actual_velocity);
-        bindings::encode_can_0x287_MagCurr(&mut fr1, state.mag_current);
-        bindings::encode_can_0x287_Voltage(&mut fr1, state.voltage);
-        bindings::encode_can_0x287_SystemReady(&mut fr1, state.system_ready as u8);
-        bindings::encode_can_0x287_Error(&mut fr1, state.error as u8);
-        bindings::encode_can_0x287_Warning(&mut fr1, state.warning as u8);
-        bindings::encode_can_0x287_HVOnAck(&mut fr1, state.hv_on_ack as u8);
-        bindings::encode_can_0x287_HVOn(&mut fr1, state.hv_on as u8);
-        bindings::encode_can_0x287_InverterOnAck(&mut fr1, state.inverter_on_ack as u8);
-        bindings::encode_can_0x287_InverterOn(&mut fr1, state.inverter_on as u8);
-        bindings::encode_can_0x287_Derating(&mut fr1, state.derating as u8);
+        bindings::can1_encode_ErrorsFL_diagnostic_number_fl(
+            &mut status_errors,
+            state.error_code,
+        );
+        bindings::can1_encode_ErrorsFL_error_info_1_fl(
+            &mut status_errors,
+            state.error_info1,
+        );
+        bindings::can1_encode_ErrorsFL_error_info_2_fl(
+            &mut status_errors,
+            state.error_info2,
+        );
+        bindings::can1_encode_ErrorsFL_error_info_3_fl(
+            &mut status_errors,
+            state.error_info3,
+        );
+        bindings::can1_encode_StatusWordFL_system_ready_fl(
+            &mut status,
+            state.system_ready as u8,
+        );
+        bindings::can1_encode_StatusWordFL_error_fl(
+            &mut status,
+            state.error as u8,
+        );
+        bindings::can1_encode_StatusWordFL_warning_fl(
+            &mut status,
+            state.warning as u8,
+        );
+        bindings::can1_encode_StatusWordFL_quit_dc_on_fl(
+            &mut status,
+            state.hv_on_ack as u8,
+        );
+        bindings::can1_encode_StatusWordFL_dc_on_fl(
+            &mut status,
+            state.hv_on as u8,
+        );
+        bindings::can1_encode_StatusWordFL_quit_inverter_on_fl(
+            &mut status,
+            state.inverter_on_ack as u8,
+        );
+        bindings::can1_encode_StatusWordFL_inverter_on_fl(
+            &mut status,
+            state.inverter_on as u8,
+        );
+        bindings::can1_encode_StatusWordFL_derating_fl(
+            &mut status,
+            state.derating as u8,
+        );
 
-        bindings::encode_can_0x289_TempMotor(&mut fr2, state.temp_motor);
-        bindings::encode_can_0x289_TempInv(&mut fr2, state.temp_inv);
-        bindings::encode_can_0x289_TempIGBT(&mut fr2, state.temp_igbt);
-        bindings::encode_can_0x289_ErrorInfo(&mut fr2, state.error_info);
+        bindings::can1_encode_ActualValuesFL_actual_speed_fl(
+            &mut actual,
+            state.actual_velocity,
+        );
+        bindings::can1_encode_ActualValuesFL_actual_torque_fl(
+            &mut actual,
+            state.actual_torque,
+        );
+        bindings::can1_encode_ActualValuesFL_id_magn_fl(
+            &mut actual,
+            state.id,
+        );
+        bindings::can1_encode_ActualValuesFL_iq_torque_fl(
+            &mut actual,
+            state.iq,
+        );
+        bindings::can1_encode_ActualValues2FL_isd_fl(
+            &mut actual2,
+            state.isd,
+        );
+        bindings::can1_encode_ActualValues2FL_isq_fl(
+            &mut actual2,
+            state.isq,
+        );
+        bindings::can1_encode_ActualValues3FL_actual_power_fl(
+            &mut mid,
+            state.actual_power,
+        );
+        bindings::can1_encode_ActualValues3FL_kt_fl(&mut mid, state.kt);
+        bindings::can1_encode_ActualValues4FL_motor_temp_fl(
+            &mut low,
+            state.temp_motor,
+        );
+        bindings::can1_encode_ActualValues4FL_inverter_temp_fl(
+            &mut low,
+            state.temp_inv,
+        );
+        bindings::can1_encode_ActualValues4FL_igbt_temp_fl(
+            &mut low,
+            state.temp_igbt,
+        );
+        bindings::can1_encode_ActualValues4FL_dc_voltage_fl(
+            &mut low,
+            state.voltage.max(0) as u16,
+        );
+        bindings::can1_encode_ActualValues5FL_converter_peak_current_fl(
+            &mut log,
+            state.conv_peak_current,
+        );
+        bindings::can1_encode_ActualValues5FL_nominal_torque_fl(
+            &mut log,
+            state.nominal_torque,
+        );
     }
 
-    write_frame(socket, config::FR_FEEDBACK_1_CAN_ID, &fr1.payload.to_le_bytes())?;
-    write_frame(socket, config::FR_FEEDBACK_2_CAN_ID, &fr2.payload.to_le_bytes())
+    write_frame(
+        socket,
+        config::STATUSWORD_CAN_ID,
+        &status.payload.to_le_bytes()[..config::STATUSWORD_CAN_DLC],
+    )?;
+    write_frame(
+        socket,
+        config::STATUSWORD_ERRORS_CAN_ID,
+        &status_errors.payload.to_le_bytes()[..config::STATUSWORD_ERRORS_CAN_DLC],
+    )?;
+    write_frame(
+        socket,
+        config::ACTUAL_VALUES_CAN_ID,
+        &actual.payload.to_le_bytes()[..config::ACTUAL_VALUES_CAN_DLC],
+    )?;
+    write_frame(
+        socket,
+        config::ACTUAL_VALUES_2_CAN_ID,
+        &actual2.payload.to_le_bytes()[..config::ACTUAL_VALUES_2_CAN_DLC],
+    )?;
+    write_frame(
+        socket,
+        config::MID_FREQ_CAN_ID,
+        &mid.payload.to_le_bytes()[..config::MID_FREQ_CAN_DLC],
+    )?;
+    write_frame(
+        socket,
+        config::LOW_FREQ_CAN_ID,
+        &low.payload.to_le_bytes()[..config::LOW_FREQ_CAN_DLC],
+    )?;
+    write_frame(
+        socket,
+        config::LOG_CAN_ID,
+        &log.payload.to_le_bytes()[..config::LOG_CAN_DLC],
+    )
 }
 
 fn read_command_frames(
@@ -554,24 +915,38 @@ fn read_command_frames(
     loop {
         match socket.read_frame() {
             Ok(frame) => {
-                if frame.raw_id() == config::FR_COMMAND_CAN_ID {
+                if frame.raw_id() == config::CONTROL_WORD_CAN_ID {
                     let payload = payload_from_frame(&frame);
-                    let mut obj = bindings::can_0x188_VCUInvFR_obj_t { payload };
+                    let mut obj = bindings::can1_can_ControlWordFL_obj_t {
+                        payload: payload as u16,
+                    };
                     unsafe {
                         last_command.dc_on =
-                            decode_bool(bindings::decode_can_0x188_AMK_bDcOn, &mut obj);
+                            decode_bool(bindings::can1_decode_ControlWordFL_set_dc_on_fl, &mut obj);
                         last_command.inverter_on =
-                            decode_bool(bindings::decode_can_0x188_AMK_bInverterOn, &mut obj);
+                            decode_bool(bindings::can1_decode_ControlWordFL_set_inverter_on_fl, &mut obj);
                         last_command.enable =
-                            decode_bool(bindings::decode_can_0x188_AMK_bEnable, &mut obj);
+                            decode_bool(bindings::can1_decode_ControlWordFL_set_enable_fl, &mut obj);
                         last_command.error_reset =
-                            decode_bool(bindings::decode_can_0x188_AMK_bErrorReset, &mut obj);
-                        last_command.target_velocity =
-                            decode_i16(bindings::decode_can_0x188_TargetVel, &mut obj);
-                        last_command.positive_torque =
-                            decode_f64(bindings::decode_can_0x188_PosTorq, &mut obj);
-                        last_command.negative_torque =
-                            decode_f64(bindings::decode_can_0x188_NegTorq, &mut obj);
+                            decode_bool(bindings::can1_decode_ControlWordFL_set_error_reset_fl, &mut obj);
+                    }
+                    let _ = updates.send(WorkerUpdate::Command(last_command.clone()));
+                } else if frame.raw_id() == config::SETPOINT_CAN_ID {
+                    let payload = payload_from_frame(&frame);
+                    let mut obj = bindings::can1_can_SetpointsFL_obj_t { payload };
+                    unsafe {
+                        last_command.target_velocity = decode_i16(
+                            bindings::can1_decode_SetpointsFL_speed_setpoint_fl,
+                            &mut obj,
+                        );
+                        last_command.positive_torque = decode_f32(
+                            bindings::can1_decode_SetpointsFL_positive_torque_lim_fl,
+                            &mut obj,
+                        );
+                        last_command.negative_torque = decode_f32(
+                            bindings::can1_decode_SetpointsFL_negative_torque_lim_fl,
+                            &mut obj,
+                        );
                     }
                     let _ = updates.send(WorkerUpdate::Command(last_command.clone()));
                 }
@@ -613,8 +988,8 @@ unsafe fn decode_bool<T>(decoder: unsafe extern "C" fn(*mut T, *mut u8), obj: &m
     value != 0
 }
 
-unsafe fn decode_f64<T>(decoder: unsafe extern "C" fn(*mut T, *mut f64), obj: &mut T) -> f64 {
-    let mut value = 0_f64;
+unsafe fn decode_f32<T>(decoder: unsafe extern "C" fn(*mut T, *mut f32), obj: &mut T) -> f32 {
+    let mut value = 0_f32;
     unsafe {
         decoder(obj, &mut value);
     }

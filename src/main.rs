@@ -13,6 +13,8 @@ use iced::{application, Settings, Task, Theme};
 struct Cli {
     #[arg(short, long)]
     can: Option<String>,
+    #[arg(long)]
+    test_mode: bool,
     #[arg(index = 1)]
     can_positional: Option<String>,
 }
@@ -25,13 +27,16 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "can0".to_string());
 
     application(
-        |app: &app::App| format!("Inverter Standalone FR [{}]", app.can_interface),
+        |app: &app::App| {
+            let suffix = if app.test_mode { " TEST" } else { "" };
+            format!("Inverter Standalone FR [{}]{}", app.can_interface, suffix)
+        },
         app::update,
         app::view,
     )
     .theme(|_| Theme::Dark)
     .subscription(app::subscription)
     .settings(Settings::default())
-    .run_with(move || (app::App::new(can_name), Task::none()))
+    .run_with(move || (app::App::new(can_name, cli.test_mode), Task::none()))
     .map_err(Into::into)
 }

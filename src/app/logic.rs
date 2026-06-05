@@ -47,12 +47,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::KeyReleased(KeyShortcut::H) | Message::KeyReleased(KeyShortcut::Space) => {}
         Message::HvToggled(enabled) => app.set_hv_requested(enabled),
         Message::RfToggled(enabled) => {
-            if enabled && !app.hv_enabled {
+            if enabled && !app.test_mode && !app.hv_enabled {
                 app.error_text = Some("cannot enable R before H".to_string());
             } else {
                 app.rf_enabled = enabled;
                 app.send_command(crate::can::WorkerCommand::SetRf(enabled));
             }
+        }
+        Message::ControlBitToggled(bit, enabled) => {
+            app.send_command(crate::can::WorkerCommand::SetControlBit(bit, enabled));
         }
         Message::ResetErrors => {
             app.reset_flash_until = Some(Instant::now() + Duration::from_millis(700));
@@ -60,7 +63,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::StopAll => app.stop_all(),
         Message::TorqueChanged(value) => {
-            if !app.inverter_ack_ready() {
+            if !app.test_mode && !app.inverter_ack_ready() {
                 app.error_text = Some("cannot set torque before inverter on ack".to_string());
             } else {
                 app.torque_value = value;
@@ -68,7 +71,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::SpeedChanged(value) => {
-            if !app.inverter_ack_ready() {
+            if !app.test_mode && !app.inverter_ack_ready() {
                 app.error_text = Some("cannot set target speed before inverter on ack".to_string());
             } else {
                 app.speed_value = value;

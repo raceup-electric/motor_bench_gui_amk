@@ -3,22 +3,20 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
-    println!("cargo:rerun-if-changed=dbc/can1_sge08.h");
-    println!("cargo:rerun-if-changed=dbc/can1_sge08.c");
+    println!("cargo:rerun-if-changed=can1/can1.h");
+    println!("cargo:rerun-if-changed=can1/can1.c");
 
     cc::Build::new()
-        .file("dbc/can1_sge08.c")
-        .include("dbc")
+        .file("can1/can1.c")
+        .include("can1")
         .flag_if_supported("-Wno-unused-parameter")
         .compile("dbc_bindings");
 
     let bindings = bindgen::Builder::default()
         .header("wrapper.h")
-        .allowlist_var("CAN_ID_(VCUINV(RR|RL|FR|FL)|INVERTER(RR|RL|FR|FL)[12])")
-        .allowlist_type("can_0x(184|185|188|189|283|284|285|286|287|288|289|28a)_.*")
-        .allowlist_function(
-            "(decode|encode)_can_0x(184|185|188|189|283|284|285|286|287|288|289|28a)_.*",
-        )
+        .allowlist_var("CAN1_.*")
+        .allowlist_type("can1_can_.*")
+        .allowlist_function("can1_.*")
         .generate()
         .expect("failed to generate bindings");
 
