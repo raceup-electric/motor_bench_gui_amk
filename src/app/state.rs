@@ -7,7 +7,6 @@ use crate::can::{ControlBit, FeedbackSnapshot, WorkerCommand, WorkerUpdate};
 use crate::chart::{ChartSample, ChartViewport};
 use crate::config;
 
-const MAX_IMPULSE_TORQUE: f32 = 21.0;
 const HIGH_TORQUE_ZERO_PAUSE_THRESHOLD: f32 = 15.0;
 
 pub struct App {
@@ -268,9 +267,9 @@ impl App {
             .ok()
             .map(|value| value.round() as i32)
             .unwrap_or(0);
-        let next = if (1..21).contains(&current) {
+        let next = if (1..config::MAX_TORQUE_NM as i32).contains(&current) {
             current + 1
-        } else if current == 21 {
+        } else if current == config::MAX_TORQUE_NM as i32 {
             1
         } else {
             1
@@ -281,10 +280,10 @@ impl App {
 
 fn effective_step_count(base_torque: f32, requested_steps: u32) -> u32 {
     let base_torque = clamp_impulse_torque(base_torque).abs();
-    let max_steps = (MAX_IMPULSE_TORQUE - base_torque).floor() as u32 + 1;
+    let max_steps = (config::MAX_TORQUE_NM - base_torque).floor() as u32 + 1;
     requested_steps.max(1).min(max_steps.max(1))
 }
 
 fn clamp_impulse_torque(torque: f32) -> f32 {
-    torque.clamp(-MAX_IMPULSE_TORQUE, MAX_IMPULSE_TORQUE)
+    torque.clamp(-config::MAX_TORQUE_NM, config::MAX_TORQUE_NM)
 }

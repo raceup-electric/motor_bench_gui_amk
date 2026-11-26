@@ -16,7 +16,6 @@ const FRAME_TIMEOUT: Duration = Duration::from_millis(config::INVERTER_FRAME_TIM
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(config::CAN_RECONNECT_INTERVAL_MS);
 const TORQUE_RAMP_UP_DURATION: Duration = Duration::from_millis(config::TORQUE_RAMP_UP_MS);
 const TORQUE_RAMP_DOWN_DURATION: Duration = Duration::from_millis(config::TORQUE_RAMP_DOWN_MS);
-const MAX_IMPULSE_TORQUE: f32 = 21.0;
 const HIGH_TORQUE_ZERO_PAUSE_THRESHOLD: f32 = 15.0;
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -873,7 +872,7 @@ fn lerp_torque(start: f32, end: f32, elapsed: Duration, duration: Duration) -> f
 
 fn effective_step_count(base_torque: f32, requested_steps: u32) -> u32 {
     let base_torque = clamp_command_torque(base_torque).abs();
-    let max_steps = (MAX_IMPULSE_TORQUE - base_torque).floor() as u32 + 1;
+    let max_steps = (config::MAX_TORQUE_NM - base_torque).floor() as u32 + 1;
     requested_steps.max(1).min(max_steps.max(1))
 }
 
@@ -1021,6 +1020,8 @@ fn encode_control_word(control: ControlWord) -> [u8; 8] {
 
 fn encode_setpoint_frame(speed: i16, torque: f32) -> [u8; 8] {
     let (positive_torque, negative_torque) = split_command_torque(torque);
+    let positive_torque = positive_torque / config::NOMINAL_TORQUE_NM * 100.0;
+    let negative_torque = negative_torque / config::NOMINAL_TORQUE_NM * 100.0;
     match config::CONTROLLED_INVERTER {
         config::InverterPosition::Fr => {
             let mut obj = bindings::can1_can_SetpointsFR_obj_t { payload: 0 };
@@ -1062,7 +1063,7 @@ fn encode_setpoint_frame(speed: i16, torque: f32) -> [u8; 8] {
 }
 
 fn clamp_command_torque(torque: f32) -> f32 {
-    torque.clamp(-MAX_IMPULSE_TORQUE, MAX_IMPULSE_TORQUE)
+    torque.clamp(-config::MAX_TORQUE_NM, config::MAX_TORQUE_NM)
 }
 
 fn split_command_torque(torque: f32) -> (f32, f32) {
@@ -1071,6 +1072,28 @@ fn split_command_torque(torque: f32) -> (f32, f32) {
         (0.0, torque)
     } else {
         (torque, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn torque_setpoint_uses_percent_of_nominal_torque() {
+        for (torque_nm, positive_percent, negative_percent) in [
+            (5.0, 45.0, 0.0),
+            (-5.0, 0.0, -45.0),
+            (29.0, 261.3, 0.0),
+            (-29.0, 0.0, -261.3),
+        ]
+        {
+            let frame = encode_setpoint_frame(0, torque_nm);
+            let positive = i16::from_le_bytes([frame[2], frame[3]]) as f32 * 0.1;
+            let negative = i16::from_le_bytes([frame[4], frame[5]]) as f32 * 0.1;
+            assert!((positive - positive_percent).abs() <= 0.1);
+            assert!((negative - negative_percent).abs() <= 0.1);
+        }
     }
 }
 

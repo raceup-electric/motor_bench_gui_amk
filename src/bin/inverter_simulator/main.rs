@@ -592,11 +592,11 @@ fn view(app: &App) -> Element<'_, Message> {
             app.last_command.target_velocity
         )),
         text(format!(
-            "Positive Torque: {}",
+            "Positive Torque: {} %",
             app.last_command.positive_torque
         )),
         text(format!(
-            "Negative Torque: {}",
+            "Negative Torque: {} %",
             app.last_command.negative_torque
         )),
     ]

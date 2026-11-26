@@ -44,7 +44,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         text("Live Telemetry").size(22),
         text(format!("Status: {}", app.snapshot.status_text)).size(18),
         text(format!(
-            "Velocity: {} | Torque: {} | Voltage: {}",
+            "Velocity: {} | Torque: {} % | Voltage: {}",
             app.snapshot.actual_velocity, app.snapshot.actual_torque, app.snapshot.voltage
         ))
         .size(18),
@@ -126,10 +126,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .width(Length::Fill);
 
     let torque_controls = column![
-        text(format!("Torque: {:.1}", app.torque_value)),
-        slider(-21.0..=21.0, app.torque_value, Message::TorqueChanged)
-            .step(0.1_f32)
-            .width(280),
+        text(format!("Torque: {:.1} Nm", app.torque_value)),
+        slider(
+            -crate::config::MAX_TORQUE_NM..=crate::config::MAX_TORQUE_NM,
+            app.torque_value,
+            Message::TorqueChanged,
+        )
+        .step(0.1_f32)
+        .width(280),
     ]
     .spacing(8)
     .width(Length::Shrink);
@@ -155,7 +159,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         text("Impulse"),
         column![
             column![
-                text("Torque: signed torque request"),
+                text("Torque: signed torque request (Nm)"),
                 text_input("torque", &app.impulse_torque).on_input(Message::ImpulseTorqueChanged),
             ]
             .spacing(6),

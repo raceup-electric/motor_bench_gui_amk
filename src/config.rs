@@ -9,7 +9,7 @@ pub enum InverterPosition {
     Rr,
 }
 
-pub const CONTROLLED_INVERTER: InverterPosition = InverterPosition::Fl;
+pub const CONTROLLED_INVERTER: InverterPosition = InverterPosition::Fr;
 
 impl InverterPosition {
     pub const fn control_word_can_id(self) -> u32 {
@@ -215,3 +215,5 @@ pub const INVERTER_FRAME_TIMEOUT_MS: u64 = 500;
 pub const CAN_RECONNECT_INTERVAL_MS: u64 = 1000;
 pub const TORQUE_RAMP_UP_MS: u64 = 500;
 pub const TORQUE_RAMP_DOWN_MS: u64 = 500;
+pub const NOMINAL_TORQUE_NM: f32 = 11.1;
+pub const MAX_TORQUE_NM: f32 = 29.0;
